@@ -965,7 +965,10 @@ mod encoding {
             } else if let ColorSpace::Icc { profile, .. } = &color {
                 source = source.with_icc_profile(profile.clone());
             }
-            if let ColorSpace::Rgb { white, .. } | ColorSpace::Gray { white, .. } = &mut color {
+            if let ColorSpace::Rgb { white, .. }
+            | ColorSpace::RgbCustom { white, .. }
+            | ColorSpace::Gray { white, .. } = &mut color
+            {
                 // The luminance envelope belongs to the HDR metadata, not to the
                 // CICP tuple used by the codestream color encoding.
                 *white = None;
@@ -2067,20 +2070,16 @@ mod decoding {
         let cll =
             measure_content_light_level(&hdr.as_view(), white, None, LightLevelMethod::MaxRgb)
                 .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
-        let zenpixels::ColorSpace::Rgb { primaries, .. } = hdr.format().color else {
+        let Some(primaries) = hdr.format().color.effective_custom_primaries() else {
             return Err(whereat::at!(JxlError::UnsupportedOperation(
                 UnsupportedOperation::PixelFormat
             )));
         };
-        let (Some((r, g, b)), Some(w)) = (primaries.chromaticity(), primaries.white_point()) else {
-            return Err(whereat::at!(JxlError::UnsupportedOperation(
-                UnsupportedOperation::PixelFormat
-            )));
-        };
+        let (r, g, b) = primaries.chromaticity();
         let xy = |(x, y)| [x, y];
         let mastering = zenpixels::hdr::MasteringDisplay::new(
             [xy(r), xy(g), xy(b)],
-            xy(w),
+            xy(primaries.white_point().xy()),
             white.nits() * capacity,
             0.0,
         );

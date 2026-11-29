@@ -1082,17 +1082,31 @@ fn output_transfer(transfer: &JxlTransferFunction) -> Transfer {
     }
 }
 
-fn output_primaries(primaries: &JxlPrimaries, white: &JxlWhitePoint) -> Primaries {
-    match (primaries, white) {
-        (JxlPrimaries::SRGB, JxlWhitePoint::D65) => Primaries::Bt709,
-        (JxlPrimaries::BT2100, JxlWhitePoint::D65) => Primaries::Bt2020,
-        (JxlPrimaries::P3, JxlWhitePoint::D65) => Primaries::DisplayP3,
-        (JxlPrimaries::P3, JxlWhitePoint::DCI) => Primaries::DciP3,
-        _ => {
+fn output_rgb_space(
+    chromaticities: Option<(&JxlPrimaries, &JxlWhitePoint)>,
+    transfer: Transfer,
+    alpha: AlphaMode,
+) -> ColorSpace {
+    let primaries = match chromaticities {
+        Some((JxlPrimaries::SRGB, JxlWhitePoint::D65)) => Primaries::Bt709,
+        Some((JxlPrimaries::BT2100, JxlWhitePoint::D65)) => Primaries::Bt2020,
+        Some((JxlPrimaries::P3, JxlWhitePoint::D65)) => Primaries::DisplayP3,
+        Some((JxlPrimaries::P3, JxlWhitePoint::DCI)) => Primaries::DciP3,
+        Some((primaries, white)) => {
             let [r, g, b] = primaries.to_xy_coords();
-            CustomPrimaries::new(r, g, b, white.to_xy_coords())
-                .map_or(Primaries::Unknown, Primaries::Custom)
+            if let Some(custom) = CustomPrimaries::new(r, g, b, white.to_xy_coords()) {
+                return ColorSpace::rgb_custom(custom, transfer, SignalRange::Full, alpha, None);
+            }
+            Primaries::Unknown
         }
+        None => Primaries::Unknown,
+    };
+    ColorSpace::Rgb {
+        primaries,
+        transfer,
+        range: SignalRange::Full,
+        alpha,
+        white: None,
     }
 }
 
@@ -1120,14 +1134,14 @@ pub(crate) fn output_spec(
             intent: RenderingIntent::RelativeColorimetric,
         },
         JxlColorProfile::Simple(encoding) => {
-            let (primaries, transfer) = match encoding {
+            let (chromaticities, transfer) = match encoding {
                 JxlColorEncoding::RgbColorSpace {
                     primaries,
                     transfer_function,
                     white_point,
                     ..
                 } => (
-                    output_primaries(primaries, white_point),
+                    Some((primaries, white_point)),
                     output_transfer(transfer_function),
                 ),
                 JxlColorEncoding::GrayscaleColorSpace {
@@ -1135,10 +1149,10 @@ pub(crate) fn output_spec(
                     transfer_function,
                     ..
                 } => (
-                    output_primaries(&JxlPrimaries::SRGB, white_point),
+                    Some((&JxlPrimaries::SRGB, white_point)),
                     output_transfer(transfer_function),
                 ),
-                JxlColorEncoding::XYB { .. } => (Primaries::Unknown, Transfer::Unknown),
+                JxlColorEncoding::XYB { .. } => (None, Transfer::Unknown),
             };
             if order.is_gray_family() {
                 ColorSpace::Gray {
@@ -1148,13 +1162,7 @@ pub(crate) fn output_spec(
                     white: None,
                 }
             } else {
-                ColorSpace::Rgb {
-                    primaries,
-                    transfer,
-                    range: SignalRange::Full,
-                    alpha,
-                    white: None,
-                }
+                output_rgb_space(chromaticities, transfer, alpha)
             }
         }
     };
@@ -1222,6 +1230,24 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn rgb_output_keeps_nonstandard_white_point() {
+        let color = output_rgb_space(
+            Some((&JxlPrimaries::P3, &JxlWhitePoint::E)),
+            Transfer::Linear,
+            AlphaMode::Straight,
+        );
+        let primaries = color.custom_primaries().expect("explicit chromaticities");
+        assert_eq!(
+            primaries.white_point().xy(),
+            JxlWhitePoint::E.to_xy_coords()
+        );
+        let (r, g, b) = primaries.chromaticity();
+        assert_eq!([r, g, b], JxlPrimaries::P3.to_xy_coords());
+        assert_eq!(color.transfer(), Some(Transfer::Linear));
+        assert_eq!(color.alpha(), AlphaMode::Straight);
+    }
 
     /// Helper: read a test file from the zenjxl-decoder resource directory.
     fn read_jxl_test_file(name: &str) -> Vec<u8> {
