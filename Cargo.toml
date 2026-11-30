@@ -48,20 +48,20 @@ ultrahdr-core = { version = "0.6.0", optional = true, default-features = false, 
 # Unpublished paired contract and native backends, pinned for reproducible CI.
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
-zenpng = { git = "https://github.com/imazen/zenpng", rev = "50595178278569af87f79f62ebfab76cc72e71ad" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "4cf7e03c8dcf32181dad5bd7212fdd2d3063f2b3" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "b50a0bf9e1b7ed1d43aba1c4feb21f62e516718c" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "cbd935b5629a95fa68bbaec66613d8f604863b15" }
+zenpng = { git = "https://github.com/imazen/zenpng", rev = "d00977dd5d3cfe275dee3656404229972783e99d" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "631855c61db6e84e8cb574644f8fe265e8632b25" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "8d61688b2eb5166834732661e77d21e5fed9524d" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "743d97a78529f4b60ed933cbab026bb3020d8474" }
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e1c366b089b29511ef66f1b5af5d9e208dbff5d1" }
 zenflate = { git = "https://github.com/imazen/zenflate", rev = "7270e38faca9cdbae793938fa229d40ac4fe4c39" }
-butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "eb042ba64c949588f25ccab70f512c913a3c3834" }
+butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "cd9f0c2fcf03c0e85e4ef77ab29072488b4e62b5" }
 garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
 linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "fbe130f7fb42f342466605b55fef9b4fe5aabc60" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "fbe130f7fb42f342466605b55fef9b4fe5aabc60" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "fbe130f7fb42f342466605b55fef9b4fe5aabc60" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
 
 [dev-dependencies]
 # Raw-frame capture + lazy symbolization for the per-site allocation profiler

@@ -174,7 +174,7 @@ mod encoding {
         PixelFormat::RGB16_SRGB,
         PixelFormat::RGBA16_SRGB,
         PixelFormat::GRAY16_SRGB,
-        zenpixels::PixelFormat::new(
+        zenpixels::PixelFormat::new_const(
             zenpixels::SampleLayout::new(
                 zenpixels::SampleType::U16,
                 zenpixels::ChannelOrder::GrayAlpha,
@@ -185,7 +185,7 @@ mod encoding {
         PixelFormat::RGBF32_LINEAR,
         PixelFormat::RGBAF32_LINEAR,
         PixelFormat::GRAYF32_LINEAR,
-        zenpixels::PixelFormat::new(
+        zenpixels::PixelFormat::new_const(
             zenpixels::SampleLayout::new(
                 zenpixels::SampleType::F32,
                 zenpixels::ChannelOrder::GrayAlpha,
@@ -652,8 +652,8 @@ mod encoding {
                 JxlEncMode::Lossless(c) => (true, c.effort()),
             };
             let descriptor = image.pixel_format();
-            let input_bpp = descriptor.layout.bytes_per_pixel() as u8;
-            let has_alpha = descriptor.layout.order.has_alpha_slot();
+            let input_bpp = descriptor.layout().bytes_per_pixel() as u8;
+            let has_alpha = descriptor.layout().order().has_alpha_slot();
             match jxl_encoder::estimate_encode(
                 image.width(),
                 image.height(),
@@ -834,13 +834,13 @@ mod encoding {
 
         /// Map a PixelFormat to the jxl-encoder PixelLayout.
         fn descriptor_to_layout(desc: &PixelFormat) -> Result<PixelLayout, At<JxlError>> {
-            if !desc.layout.packing.is_full() {
+            if !desc.layout().packing().is_full() {
                 return Err(whereat::at!(JxlError::UnsupportedOperation(
                     UnsupportedOperation::PixelFormat
                 )));
             }
-            let layout = desc.layout.order;
-            let ct = desc.layout.sample;
+            let layout = desc.layout().order();
+            let ct = desc.layout().sample();
             match (layout, ct) {
                 // U8
                 (ChannelOrder::Rgb, SampleType::U8) => Ok(PixelLayout::Rgb8),
@@ -950,8 +950,8 @@ mod encoding {
                     .with_color_authority(ColorAuthority::Cicp);
             }
             let metadata_is_provenance = self.pixels_origin.as_ref().is_some_and(|origin| {
-                metadata_cicp.is_some_and(|cicp| origin.cicp == Some(cicp))
-                    || metadata_icc.is_some_and(|icc| origin.icc.as_ref() == Some(icc))
+                metadata_cicp.is_some_and(|cicp| origin.cicp() == Some(cicp))
+                    || metadata_icc.is_some_and(|icc| origin.icc() == Some(icc))
             });
             if !metadata_is_provenance && (metadata_cicp.is_some() || metadata_icc.is_some()) {
                 let samples = if gray {
@@ -961,7 +961,8 @@ mod encoding {
                 };
                 color = zencodec::helpers::pixel_format_for_decoded_pixels(samples, &source, None)
                     .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?
-                    .color;
+                    .color()
+                    .clone();
             } else if let ColorSpace::Icc { profile, .. } = &color {
                 source = source.with_icc_profile(profile.clone());
             }
@@ -1227,9 +1228,9 @@ mod encoding {
                 if width == 0 || height == 0 {
                     return Err(whereat::at!(JxlError::InvalidInput("empty canvas".into())));
                 }
-                if descriptor.layout.sample != SampleType::U8
+                if descriptor.layout().sample() != SampleType::U8
                     || !matches!(
-                        descriptor.layout.order,
+                        descriptor.layout().order(),
                         ChannelOrder::Rgbx | ChannelOrder::Bgrx
                     )
                 {
@@ -1247,7 +1248,7 @@ mod encoding {
             pixels: PixelView<'_>,
         ) -> Result<EncodeOutput, At<zencodec::CodecError>> {
             self.check_one_shot().map_err(zencodec::CodecError::of)?;
-            self.pixels_color = Some(pixels.format().color.clone());
+            self.pixels_color = Some(pixels.format().color().clone());
             self.pixels_origin = pixels.origin().cloned();
             self.pixels_hdr = pixels.hdr();
             // The fallible body stays `At<JxlError>` (internal `?` sites
@@ -1258,8 +1259,8 @@ mod encoding {
 
                 // Rgbx8 / Bgrx8: byte 3 is undefined padding — strip to 3-channel RGB
                 // so the encoder doesn't treat the padding as alpha.
-                let pf = pixels.format().layout.order;
-                if pixels.format().layout.sample == SampleType::U8
+                let pf = pixels.format().layout().order();
+                if pixels.format().layout().sample() == SampleType::U8
                     && matches!(pf, ChannelOrder::Rgbx | ChannelOrder::Bgrx)
                 {
                     self.check_limits(width, height)?;
@@ -1341,7 +1342,7 @@ mod encoding {
                 if let Some(limits) = &self.limits {
                     let bytes = u64::from(width)
                         .checked_mul(u64::from(total))
-                        .and_then(|n| n.checked_mul(desc.layout.bytes_per_pixel() as u64))
+                        .and_then(|n| n.checked_mul(desc.layout().bytes_per_pixel() as u64))
                         .ok_or_else(|| {
                             whereat::at!(JxlError::OutOfMemory("row capacity overflow".into()))
                         })?;
@@ -1352,9 +1353,9 @@ mod encoding {
 
                 // Rgbx8 / Bgrx8: strip padding byte and coerce to Rgb8 in the
                 // accumulated buffer, then treat the stream as Rgb8 internally.
-                let pf = desc.layout.order;
+                let pf = desc.layout().order();
                 let (layout, bytes_cow): (PixelLayout, alloc::borrow::Cow<'_, [u8]>) =
-                    if desc.layout.sample == SampleType::U8
+                    if desc.layout().sample() == SampleType::U8
                         && matches!(pf, ChannelOrder::Rgbx | ChannelOrder::Bgrx)
                     {
                         let raw = rows.to_contiguous_bytes().map_err(|error| {
@@ -1408,7 +1409,7 @@ mod encoding {
                         *rows_pushed = total;
                     }
                 }
-                self.pixels_color = Some(desc.color.clone());
+                self.pixels_color = Some(desc.color().clone());
                 Ok(())
             })()
             .map_err(zencodec::CodecError::of)
@@ -1508,8 +1509,8 @@ mod encoding {
                 }
 
                 let desc = pixels.format();
-                let pf = desc.layout.order;
-                let strip_padding = desc.layout.sample == SampleType::U8
+                let pf = desc.layout().order();
+                let strip_padding = desc.layout().sample() == SampleType::U8
                     && matches!(pf, ChannelOrder::Rgbx | ChannelOrder::Bgrx);
                 let layout = if strip_padding {
                     PixelLayout::Rgb8
@@ -1992,8 +1993,8 @@ mod decoding {
         )?;
         let gm_pixels = gm_result.pixels;
         let channels = match (
-            gm_pixels.format().layout.order,
-            gm_pixels.format().layout.sample,
+            gm_pixels.format().layout().order(),
+            gm_pixels.format().layout().sample(),
         ) {
             (zenpixels::ChannelOrder::Gray, zenpixels::SampleType::U8) => 1u8,
             (zenpixels::ChannelOrder::Rgb, zenpixels::SampleType::U8) => 3u8,
@@ -2015,7 +2016,7 @@ mod decoding {
         // Output form: honor an f16 preference; default linear f32 RGBA.
         let wants_f16 = preferred
             .iter()
-            .any(|d| d.layout.sample == zenpixels::SampleType::F16);
+            .any(|d| d.layout().sample() == zenpixels::SampleType::F16);
         let format = if wants_f16 {
             HdrOutputFormat::LinearF16
         } else {
@@ -2028,15 +2029,16 @@ mod decoding {
         // transfer, gamut change, or quantization for native linear RGB bases.
         let view = base.as_view();
         let rgba;
-        let view = if view.format().layout == zenpixels::SampleLayout::RGBF32 {
+        let view = if view.format().layout() == zenpixels::SampleLayout::RGBF32 {
             use zenpixels_convert::{ConvertPolicy, convert_to_buf_with_peak};
             let spec = PixelFormat::new(
                 zenpixels::SampleLayout::RGBAF32,
                 view.format()
-                    .color
+                    .color()
                     .clone()
                     .with_alpha(zenpixels::AlphaMode::Straight),
-            );
+            )
+            .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
             rgba = convert_to_buf_with_peak(
                 &view,
                 &spec,
@@ -2068,7 +2070,7 @@ mod decoding {
         let cll =
             measure_content_light_level(&hdr.as_view(), white, None, LightLevelMethod::MaxRgb)
                 .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
-        let Some(primaries) = hdr.format().color.effective_custom_primaries() else {
+        let Some(primaries) = hdr.format().color().effective_custom_primaries() else {
             return Err(whereat::at!(JxlError::UnsupportedOperation(
                 UnsupportedOperation::PixelFormat
             )));
@@ -2084,7 +2086,7 @@ mod decoding {
         info.source_color.content_light_level = Some(cll);
         info.source_color.mastering_display = Some(mastering);
         info.source_color.diffuse_white = Some(white);
-        let color = hdr.format().color.clone().with_white(white);
+        let color = hdr.format().color().clone().with_white(white);
         let hdr = hdr
             .relabel_color(color)
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?
@@ -2143,7 +2145,7 @@ mod decoding {
         PixelFormat::RGB16_SRGB,
         PixelFormat::RGBA16_SRGB,
         PixelFormat::GRAY16_SRGB,
-        zenpixels::PixelFormat::new(
+        zenpixels::PixelFormat::new_const(
             zenpixels::SampleLayout::new(
                 zenpixels::SampleType::U16,
                 zenpixels::ChannelOrder::GrayAlpha,
@@ -2154,7 +2156,7 @@ mod decoding {
         PixelFormat::RGBF32_LINEAR,
         PixelFormat::RGBAF32_LINEAR,
         PixelFormat::GRAYF32_LINEAR,
-        zenpixels::PixelFormat::new(
+        zenpixels::PixelFormat::new_const(
             zenpixels::SampleLayout::new(
                 zenpixels::SampleType::F32,
                 zenpixels::ChannelOrder::GrayAlpha,
@@ -2221,7 +2223,7 @@ mod decoding {
             // overhead). Reported SERIAL: jxl-rs can thread, but the wrapper
             // does not characterize a scaling knee, so the estimate does not
             // promise core scaling.
-            let out_bpp = image.pixel_format().layout.bytes_per_pixel() as u8;
+            let out_bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
             match estimate_jxl_decode(image.width(), image.height(), out_bpp) {
                 Some((peak, wall_ms)) => ResourceEstimate::new(peak, wall_ms)
                     .with_threading(ThreadingInformation::SERIAL)
@@ -3075,7 +3077,7 @@ mod decoding {
                         let mut source = bundle_to_gain_map_source(gm);
                         source.metadata.params = params;
                         let mut gm_info = source.metadata.clone();
-                        let order = gm_result.pixels.format().layout.order;
+                        let order = gm_result.pixels.format().layout().order();
                         let channels = match order {
                             zenpixels::ChannelOrder::Gray => 1,
                             zenpixels::ChannelOrder::Rgb => 3,

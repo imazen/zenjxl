@@ -429,28 +429,28 @@ pub(crate) fn choose_pixel_format(
     if !preferred.is_empty() {
         for desc in preferred {
             // Can we produce this channel type without precision loss?
-            if !desc.layout.packing.is_full() {
+            if !desc.layout().packing().is_full() {
                 continue;
             }
-            let ct = desc.layout.sample;
+            let ct = desc.layout().sample();
             if !can_produce_losslessly(native_channel_type, ct) {
                 continue;
             }
             // Can we produce this layout from the native data?
-            if !layout_compatible(native_layout, desc.layout.order) {
+            if !layout_compatible(native_layout, desc.layout().order()) {
                 continue;
             }
             // Only allow grayscale output when the source is actually grayscale.
             // XYB-encoded JXL files have 3 color channels internally even if
             // the color profile says "gray", and jxl-rs rejects grayscale output
             // for 3-channel images.
-            if (desc.layout.order == ChannelOrder::Gray
-                || desc.layout.order == ChannelOrder::GrayAlpha)
+            if (desc.layout().order() == ChannelOrder::Gray
+                || desc.layout().order() == ChannelOrder::GrayAlpha)
                 && !is_gray
             {
                 continue;
             }
-            return build_chosen(ct, desc.layout.order, has_alpha, num_extra);
+            return build_chosen(ct, desc.layout().order(), has_alpha, num_extra);
         }
     }
 
@@ -1115,7 +1115,7 @@ pub(crate) fn output_spec(
     profile: &JxlColorProfile,
     alpha: AlphaMode,
 ) -> PixelFormat {
-    let order = layout.order;
+    let order = layout.order();
     let alpha = if order.has_alpha_slot() {
         alpha
     } else {
@@ -1127,12 +1127,15 @@ pub(crate) fn output_spec(
             icc: Some(alloc::sync::Arc::from(icc.as_slice())),
             alpha,
         },
-        JxlColorProfile::Icc(icc) => ColorSpace::Icc {
-            profile: alloc::sync::Arc::from(icc.as_slice()),
-            color_channels: (order.channels() - usize::from(order.has_alpha_slot())) as u8,
+        JxlColorProfile::Icc(icc) => ColorSpace::from_icc(
+            alloc::sync::Arc::from(icc.as_slice()),
             alpha,
-            intent: RenderingIntent::RelativeColorimetric,
-        },
+            RenderingIntent::RelativeColorimetric,
+        )
+        .unwrap_or(ColorSpace::Untagged {
+            total_channels: order.channels() as u8,
+            alpha,
+        }),
         JxlColorProfile::Simple(encoding) => {
             let (chromaticities, transfer) = match encoding {
                 JxlColorEncoding::RgbColorSpace {
@@ -1166,7 +1169,15 @@ pub(crate) fn output_spec(
             }
         }
     };
-    PixelFormat::new(layout, color)
+    PixelFormat::new(layout, color).unwrap_or_else(|_| {
+        PixelFormat::new_const(
+            layout,
+            ColorSpace::Untagged {
+                total_channels: order.channels() as u8,
+                alpha,
+            },
+        )
+    })
 }
 
 pub(crate) fn color_origin(
