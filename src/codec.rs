@@ -1144,15 +1144,13 @@ mod encoding {
                 JxlColorCarrier::Icc(icc) => Some(icc.as_ref()),
                 _ => None,
             };
-            let hdr = self
-                .metadata
-                .as_ref()
-                .map_or(self.pixels_hdr, |meta| HdrMetadata {
-                    content_light_level: meta
-                        .content_light_level
+            let hdr = self.metadata.as_ref().map_or(self.pixels_hdr, |meta| {
+                HdrMetadata::new(
+                    meta.content_light_level
                         .or(self.pixels_hdr.content_light_level),
-                    mastering: meta.mastering_display.or(self.pixels_hdr.mastering),
-                });
+                    meta.mastering_display.or(self.pixels_hdr.mastering),
+                )
+            });
             let (hdr_bytes, hdr_len) = crate::hdr::encode(hdr).ok_or_else(|| {
                 whereat::at!(JxlError::InvalidInput(
                     "HDR mastering display is outside the hCdR grid".into()
@@ -2091,10 +2089,7 @@ mod decoding {
             .relabel_color(color)
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?
             .with_origin(base.origin().clone())
-            .with_hdr(zenpixels::HdrMetadata {
-                content_light_level: Some(cll),
-                mastering: Some(mastering),
-            });
+            .with_hdr(zenpixels::HdrMetadata::new(Some(cll), Some(mastering)));
         stop.check()
             .map_err(|e| whereat::at!(JxlError::Cancelled(e)))?;
         Ok((hdr, info))

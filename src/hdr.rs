@@ -75,10 +75,7 @@ fn decode(payload: &[u8]) -> Option<HdrMetadata> {
         )),
         _ => None,
     };
-    Some(HdrMetadata {
-        content_light_level: cll,
-        mastering,
-    })
+    Some(HdrMetadata::new(cll, mastering))
 }
 
 /// Read a bounded HDR box without scanning or allocating codestream payloads.

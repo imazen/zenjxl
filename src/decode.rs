@@ -1184,11 +1184,13 @@ pub(crate) fn color_origin(
 }
 
 pub(crate) fn hdr_metadata(data: &[u8], intensity_target: f32) -> HdrMetadata {
-    crate::hdr::from_container(data).unwrap_or_else(|| HdrMetadata {
-        content_light_level: (intensity_target > 255.0).then(|| {
-            zenpixels::ContentLightLevel::new(intensity_target.min(u16::MAX as f32) as u16, 0)
-        }),
-        mastering: None,
+    crate::hdr::from_container(data).unwrap_or_else(|| {
+        HdrMetadata::new(
+            (intensity_target > 255.0).then(|| {
+                zenpixels::ContentLightLevel::new(intensity_target.min(u16::MAX as f32) as u16, 0)
+            }),
+            None,
+        )
     })
 }
 
