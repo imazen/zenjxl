@@ -1,5 +1,7 @@
 # Changelog
 
+[![commits since latest release](https://img.shields.io/github/commits-since/imazen/zenjxl/latest?style=flat-square)](https://github.com/imazen/zenjxl/releases)
+
 ## [Unreleased]
 
 - Upgrade `archmage` dev-dependency to `0.9.33`, advance `[patch.crates-io]`
