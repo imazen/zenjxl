@@ -5,7 +5,7 @@ use zencodec::Metadata;
 use zencodec::MetadataPolicy;
 use zencodec::animation::FrameDuration as Duration;
 use zencodec::decode::{Decode, DecodeJob, DecodePolicy, DecoderConfig};
-use zencodec::encode::{EncodeJob, EncodePolicy, EncoderConfig};
+use zencodec::encode::{EncodeJob, EncodePolicy, EncoderConfig, Fidelity};
 use zencodec_testkit as tk;
 use zenjxl::{JxlDecoderConfig as D, JxlEncoderConfig as E};
 
@@ -23,7 +23,7 @@ fn timing_admission_and_all_duration_paths() {
         (ms(10), Some(ms(10))),
     ];
     tk::check_animation_timing(
-        E::new().with_lossless(true),
+        E::new().with_fidelity(Fidelity::Lossless),
         D::new(),
         img.as_slice(),
         true,
@@ -37,7 +37,7 @@ fn timing_admission_and_all_duration_paths() {
         (d(1, 30), Some(ms(33))),
     ];
     tk::check_animation_timing(
-        E::new().with_lossless(true),
+        E::new().with_fidelity(Fidelity::Lossless),
         D::new(),
         img.as_slice(),
         false,
@@ -49,7 +49,7 @@ fn timing_admission_and_all_duration_paths() {
 #[test]
 fn checked_policy_defaults_and_inventory_feature_contract() {
     let img = tk::TestImage::rgb8_gradient(16, 16);
-    let enc = E::new().with_lossless(true);
+    let enc = E::new().with_fidelity(Fidelity::Lossless);
     let bytes = enc.clone().job().encode(img.as_slice()).unwrap();
     let expected = D::new()
         .job()
@@ -60,7 +60,10 @@ fn checked_policy_defaults_and_inventory_feature_contract() {
         .metadata();
     for (policy, accepted) in [
         (EncodePolicy::none(), true),
-        (EncodePolicy::strip_all(), true),
+        (
+            EncodePolicy::none().with_color(zencodec::ColorEmitPolicy::Balanced),
+            true,
+        ),
         (EncodePolicy::none().with_strict(true), false),
     ] {
         tk::check_encode_policy_admission(
@@ -99,7 +102,7 @@ fn checked_policy_defaults_and_inventory_feature_contract() {
 fn rewrite_preserves_encoded_image_and_decoded_metadata() {
     let img = tk::TestImage::rgb8_gradient(16, 16);
     let encoded = E::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
         .encode(img.as_slice())
         .unwrap();
@@ -177,7 +180,7 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
     // controls the active image, while the original TIFF bytes stay available.
     let exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x02\0\0\0\0\0\0\0";
     assert_eq!(
-        zencodec::exif::Exif::parse(exif).unwrap().orientation(),
+        zenmeta::exif::Exif::parse(exif).unwrap().orientation(),
         Some(Orientation::FlipH)
     );
     let metadata = ImageMetadata::new()
@@ -212,7 +215,7 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
             bytes(indexes)
         );
         assert!(matches!(
-            pixels.format().color,
+            pixels.format().color(),
             zenpixels::ColorSpace::Rgb {
                 primaries: zenpixels::Primaries::Bt2020,
                 transfer: Transfer::Pq,
@@ -220,9 +223,9 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
                 ..
             }
         ));
-        assert_eq!(pixels.origin().unwrap().cicp, Some(expected_cicp));
+        assert_eq!(pixels.origin().unwrap().cicp(), Some(expected_cicp));
         assert!(
-            pixels.origin().unwrap().icc.is_none(),
+            pixels.origin().unwrap().icc().is_none(),
             "ICC is derived from the enum"
         );
         assert_eq!(output.info().source_color.cicp, Some(expected_cicp));
@@ -271,8 +274,11 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
         assert_eq!(completed.orientation_applied, applied);
         let copied = sink.metadata.unwrap().attach_owned(sink.pixels.unwrap());
         assert_eq!(copied.hdr(), output.pixels().hdr());
-        assert_eq!(copied.origin().cicp, Some(expected_cicp));
-        assert_eq!(copied.facts().depth, output.pixels().facts().depth);
+        assert_eq!(copied.origin().cicp(), Some(expected_cicp));
+        assert_eq!(
+            copied.attached_claims().depth,
+            output.pixels().attached_claims().depth
+        );
         assert_eq!(
             copied.as_view().to_contiguous_bytes().unwrap().as_ref(),
             bytes(&indexes)
@@ -282,11 +288,12 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
             Some(exif.as_slice())
         );
         let encoded = E::new()
-            .with_lossless(true)
+            .with_fidelity(Fidelity::Lossless)
             .job()
-            .with_unfiltered_metadata(
-                Metadata::from(output.info()).filtered(&zencodec::MetadataPolicy::PreserveExact),
-            )
+            .with_unfiltered_metadata(zenmeta::metadata::filter(
+                &Metadata::from(output.info()),
+                &zencodec::MetadataPolicy::PreserveExact,
+            ))
             .encode(output.pixels())
             .unwrap();
         let header = zenjxl::probe(encoded.data()).unwrap();
@@ -296,7 +303,7 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
         assert_rows(&stored, dims, &indexes);
         let reencoded_exif = stored.info().embedded_metadata.exif.as_deref().unwrap();
         assert_eq!(
-            zencodec::exif::Exif::parse(reencoded_exif)
+            zenmeta::exif::Exif::parse(reencoded_exif)
                 .unwrap()
                 .orientation(),
             Some(residual)
@@ -319,12 +326,14 @@ impl zencodec::decode::DecodeRowSink for CompletedRows {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        format: zenpixels::PixelFormat,
+        format: &zenpixels::PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         assert_eq!(strip.y, 0);
-        let pixels =
-            self.pixels
-                .insert(zenpixels::PixelBuf::new(strip.width, strip.height, format)?);
+        let pixels = self.pixels.insert(zenpixels::PixelBuf::new(
+            strip.width,
+            strip.height,
+            format.clone(),
+        )?);
         Ok(pixels.as_view_mut())
     }
 
@@ -332,7 +341,7 @@ impl zencodec::decode::DecodeRowSink for CompletedRows {
         &mut self,
         batch: zencodec::decode::BatchMeta,
         size: zencodec::decode::StripDimensions,
-        format: zenpixels::PixelFormat,
+        format: &zenpixels::PixelFormat,
         metadata: &zencodec::decode::RowMetadata,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         assert!(batch.is_final);
@@ -352,7 +361,7 @@ fn animation_sink_reports_exact_frame_completion() {
         Duration::new(1001, 15_000).unwrap(),
     ];
     let mut encoder = E::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
         .animation_frame_encoder()
         .unwrap();

@@ -4,13 +4,13 @@
 use std::borrow::Cow;
 use zencodec::animation::FrameDuration;
 use zencodec::decode::{AnimationFrameDecoder as _, DecodeJob as _, DecoderConfig as _};
-use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _};
+use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _, Fidelity};
 use zenjxl::{JxlDecoderConfig, JxlEncoderConfig};
 
 #[test]
 fn ordinary_rounding_preserves_total_and_rejection_preserves_phase() {
     let mut encoder = JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
         .animation_frame_encoder()
         .unwrap();
@@ -24,7 +24,7 @@ fn ordinary_rounding_preserves_total_and_rejection_preserves_phase() {
     let duration = FrameDuration::new(1, 30).unwrap();
     assert!(
         encoder
-            .push_frame_timed(
+            .push_frame(
                 pixels.as_view(),
                 FrameDuration::new(u64::MAX, 1).unwrap(),
                 None
@@ -35,7 +35,7 @@ fn ordinary_rounding_preserves_total_and_rejection_preserves_phase() {
     for _ in 0..30 {
         expected.push(
             encoder
-                .push_frame_timed(pixels.as_view(), duration, None)
+                .push_frame(pixels.as_view(), duration, None)
                 .unwrap(),
         );
     }
@@ -104,7 +104,7 @@ fn decoder_keeps_native_fractional_clock() {
 #[test]
 fn exact_encoding_rescales_buffered_frames() {
     let mut encoder = JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
         .animation_frame_encoder()
         .unwrap();

@@ -6,21 +6,26 @@
 use std::borrow::Cow;
 
 use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
-use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
+use zencodec::encode::{EncodeJob, Encoder, EncoderConfig, Fidelity};
 use zencodec::{Metadata, MetadataPolicy};
 use zenjxl::{JxlDecoderConfig, JxlEncoderConfig};
 use zenpixels::{PixelFormat, PixelView};
 
 fn encode(desc: PixelFormat, meta: Option<Metadata>) -> Vec<u8> {
     let (w, h) = (8u32, 4u32);
-    let bpp = desc.layout.bytes_per_pixel();
+    let bpp = desc.layout().bytes_per_pixel();
     let bytes: Vec<u8> = (0..w as usize * h as usize * bpp)
         .map(|i| (i * 37) as u8)
         .collect();
     let slice = PixelView::new(&bytes, w, h, w as usize * bpp, &desc).unwrap();
-    let mut job = JxlEncoderConfig::new().with_generic_quality(90.0).job();
+    let mut job = JxlEncoderConfig::new()
+        .with_fidelity(Fidelity::codec_quality(90.0))
+        .job();
     if let Some(m) = meta {
-        job = job.with_unfiltered_metadata(m.filtered(&MetadataPolicy::PreserveExact));
+        job = job.with_unfiltered_metadata(zenmeta::metadata::filter(
+            &m,
+            &MetadataPolicy::PreserveExact,
+        ));
     }
     job.encoder().unwrap().encode(slice).unwrap().into_vec()
 }
@@ -41,7 +46,9 @@ fn hdr_and_wide_gamut_descriptors_are_signalled_without_metadata() {
         (PixelFormat::RGB16_BT2100_PQ, 9, 16),
         (PixelFormat::RGB16_BT2100_HLG_SCENE, 9, 18),
         (
-            PixelFormat::RGB8_SRGB.with_primaries(zenpixels::Primaries::DisplayP3),
+            PixelFormat::RGB8_SRGB
+                .with_primaries(zenpixels::Primaries::DisplayP3)
+                .unwrap(),
             12,
             13,
         ),
@@ -63,9 +70,8 @@ fn hdr_and_wide_gamut_descriptors_are_signalled_without_metadata() {
 /// A JPEG-style `Exif\0\0` prefix doesn't reach the Exif box.
 #[test]
 fn a_jpeg_exif_prefix_is_not_boxed() {
-    #[allow(deprecated)] // the only EXIF writer zencodec 0.1.26 has
     let tiff = {
-        let mut e = zencodec::exif::Exif::new(zencodec::exif::TextEncoding::Ascii);
+        let mut e = zenmeta::exif::Exif::new(zenmeta::exif::TextEncoding::Ascii);
         e.set_copyright("(c) test");
         e.to_bytes()
     };

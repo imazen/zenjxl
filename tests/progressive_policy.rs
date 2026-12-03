@@ -96,7 +96,7 @@ fn progressive_rejected_when_policy_forbids() {
             // envelope (this is what a generic consumer routes on).
             assert_eq!(
                 at.error().category(),
-                zencodec::ErrorCategory::Policy(zencodec::PolicyKind::Decode),
+                zencodec::ErrorCategory::Policy(zencodec::errors::PolicyKind::Decode),
                 "progressive rejection must categorize as Policy(Decode)"
             );
             assert_eq!(at.error().codec(), Some("zenjxl"));

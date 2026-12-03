@@ -72,7 +72,7 @@ fn plan<'a>(req: &ScrubRequest<'a>) -> Result<Plan<'a>, Error> {
                     .try_into()
                     .unwrap(),
             ))
-            .map_err(|_| Error::Limit(zencodec::LimitKind::OutputSize))?,
+            .map_err(|_| Error::Limit(zencodec::errors::LimitKind::OutputSize))?,
             n => n as usize,
         };
         if len < header {
@@ -285,10 +285,13 @@ fn validate_gain_map(req: &ScrubRequest<'_>, data: &[u8]) -> Result<(), Error> {
         .get(3..3 + n)
         .ok_or(Error::Malformed("JXL gain-map parameters"))?;
     let params =
-        zencodec::gainmap::parse_iso21496_fmt(metadata, zencodec::gainmap::Iso21496Format::JxlJhgm)
+        zenmeta::gainmap::parse_iso21496_fmt(metadata, zenmeta::gainmap::Iso21496Format::JxlJhgm)
             .map_err(|_| Error::Malformed("JXL ISO gain-map parameters"))?;
     params
         .validate()
+        .map_err(|_| Error::Malformed("JXL gain-map values"))?;
+    params
+        .to_metadata()
         .map_err(|_| Error::Malformed("JXL gain-map values"))?;
     let mut p = 3 + n;
     let color_size = *data
@@ -314,7 +317,7 @@ fn box_bytes(kind: &[u8; 4], data: &[u8]) -> Result<Vec<u8>, Error> {
         .len()
         .checked_add(8)
         .and_then(|n| u32::try_from(n).ok())
-        .ok_or(Error::Limit(zencodec::LimitKind::MetadataSize))?;
+        .ok_or(Error::Limit(zencodec::errors::LimitKind::MetadataSize))?;
     let mut out = Vec::new();
     out.try_reserve_exact(size as usize)
         .map_err(|_| Error::Allocation)?;

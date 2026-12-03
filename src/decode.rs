@@ -178,7 +178,7 @@ pub struct JxlInfo {
     pub intrinsic_size: Option<(u32, u32)>,
 }
 
-impl zencodec::SourceEncodingDetails for JxlInfo {
+impl zencodec::decode::SourceEncodingDetails for JxlInfo {
     fn source_generic_quality(&self) -> Option<f32> {
         // JXL headers don't expose the encoding quality/distance.
         None
@@ -224,7 +224,7 @@ impl JxlLimits {
             if pixels > max_px {
                 return Err(JxlError::LimitExceeded(
                     "pixel count exceeds limit".into(),
-                    zencodec::LimitKind::Pixels,
+                    zencodec::errors::LimitKind::Pixels,
                 ));
             }
         }
@@ -233,7 +233,7 @@ impl JxlLimits {
             if estimated > max_mem {
                 return Err(JxlError::LimitExceeded(
                     "estimated memory exceeds limit".into(),
-                    zencodec::LimitKind::Memory,
+                    zencodec::errors::LimitKind::Memory,
                 ));
             }
         }
@@ -787,7 +787,7 @@ pub fn decode_with_options(
         stop,
         true,
         false,
-        zencodec::AllocPreference::CodecDefault,
+        zencodec::resources::AllocPreference::CodecDefault,
     )
 }
 
@@ -810,7 +810,7 @@ pub fn decode_with_options(
 /// [`JxlError::ProgressiveRejected`]. The header-only probe never decodes a
 /// frame, so this gate only matters on the decode path.
 ///
-/// `alloc_pref` is the [`AllocPreference`](zencodec::AllocPreference) for the
+/// `alloc_pref` is the [`AllocPreference`](zencodec::resources::AllocPreference) for the
 /// one untrusted-sized allocation the wrapper owns — the full-image output
 /// buffer, sized from the decoded header dimensions. Its site default is
 /// *fallible* (a forged header demanding gigabytes yields a graceful
@@ -829,7 +829,7 @@ pub(crate) fn decode_with_options_oriented(
     stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
     adjust_orientation: bool,
     reject_progressive: bool,
-    alloc_pref: zencodec::AllocPreference,
+    alloc_pref: zencodec::resources::AllocPreference,
 ) -> Result<JxlDecodeOutput, At<JxlError>> {
     let mut options = JxlDecoderOptions::default();
     options.adjust_orientation = adjust_orientation;
@@ -1106,7 +1106,7 @@ fn output_rgb_space(
         transfer,
         range: SignalRange::Full,
         alpha,
-        white: None,
+        diffuse_white: None,
     }
 }
 
@@ -1162,7 +1162,7 @@ pub(crate) fn output_spec(
                     transfer,
                     range: SignalRange::Full,
                     alpha,
-                    white: None,
+                    diffuse_white: None,
                 }
             } else {
                 output_rgb_space(chromaticities, transfer, alpha)
@@ -1207,7 +1207,7 @@ pub(crate) fn hdr_metadata(data: &[u8], intensity_target: f32) -> HdrMetadata {
 
 pub(crate) fn alloc_pixel_storage(
     sample: SampleType,
-    pref: zencodec::AllocPreference,
+    pref: zencodec::resources::AllocPreference,
     bytes: usize,
 ) -> Result<PixelStorage, At<JxlError>> {
     PixelStorage::zeroed_bytes(sample, bytes).map_err(|_| {
@@ -1235,7 +1235,7 @@ pub(crate) fn adopt_pixels(
 
 fn measure_integer_depth(pixels: &mut PixelBuf) {
     let depth = zenpixels::sample::ExactDepth::measure(&pixels.as_view()).ok();
-    pixels.assume_facts(zenpixels::SampleFacts::NONE.with_depth(depth));
+    pixels.assume_claims(zenpixels::SampleClaims::NONE.with_depth(depth));
 }
 
 #[cfg(test)]

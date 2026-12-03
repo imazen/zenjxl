@@ -39,20 +39,21 @@ fn decode_to_rgba8() {
 
     // Convert the actual output color and sample layout to packed RGBA8.
     use zenpixels::PeakSource;
-    use zenpixels_convert::{ConvertPolicy, convert_to_buf_with_peak};
-    let converted = convert_to_buf_with_peak(
-        &output.pixels.as_view(),
-        &PixelFormat::RGBA8_SRGB,
-        &ConvertPolicy::permissive(),
-        PeakSource::Measured,
-    )
-    .unwrap();
+    use zenpixels_convert::{ConvertPolicy, PixelConvertExt};
+    let converted = output
+        .pixels
+        .convert_to_with_peak(
+            &PixelFormat::RGBA8_SRGB,
+            &ConvertPolicy::permissive(),
+            PeakSource::Measured,
+        )
+        .unwrap();
     let rgba: Vec<u8> = converted.into_vec().unwrap();
 
     // Native layout straight off the PixelBuf.
     let (w, h) = (output.pixels.width(), output.pixels.height());
     let desc = output.pixels.format();
-    let _bpp = desc.layout.bytes_per_pixel();
+    let _bpp = desc.layout().bytes_per_pixel();
     let view = output.pixels.as_view();
     let borrowed: Option<&[u8]> = view.as_contiguous_bytes();
     let _ = borrowed;

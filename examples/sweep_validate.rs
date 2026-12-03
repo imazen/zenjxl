@@ -58,15 +58,17 @@
 //! inert step, lossless roundtrip mismatch, ordering breakage, encode
 //! error).
 
+mod common;
+
 use std::collections::HashMap;
 use std::io::Write as _;
 
-use imgref::ImgVec;
-use rgb::{ComponentBytes, RGB8};
-use zenjpeg_bench_utils::{
+use common::{
     RgbImage, codec_corpus_dir, generate_checkerboard, generate_complex, generate_noise,
     generate_photo_like, load_png,
 };
+use imgref::ImgVec;
+use rgb::{ComponentBytes, RGB8};
 use zenjxl::sweep::{
     AlphaCoding, BuiltConfig, LosslessVariant, LossyVariant, NamedLosslessParams, NamedLossyParams,
     QualityGrid, SweepAxes, SweepBuilder, SweepVariant, fingerprint, resolve_distance_for_quality,

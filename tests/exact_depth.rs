@@ -19,7 +19,7 @@ fn integer_grid_survives_native_and_adapter_orientation() {
             None,
         )
         .unwrap();
-        let exact = native.pixels.facts().depth.unwrap();
+        let exact = native.pixels.attached_claims().depth.unwrap();
         assert_eq!(native.info.bit_depth, Some(8));
         assert_eq!(
             exact.color_bits(),
@@ -29,7 +29,7 @@ fn integer_grid_survives_native_and_adapter_orientation() {
         let slice = native.pixels.as_view();
         for y in 0..slice.height() {
             let row = slice.row(y);
-            match descriptor.layout.sample {
+            match descriptor.layout().sample() {
                 SampleType::U8 => assert!(row.iter().all(|&v| v == 0 || v == 255)),
                 SampleType::U16 => assert!(
                     row.as_chunks::<2>()
@@ -55,8 +55,11 @@ fn integer_grid_survives_native_and_adapter_orientation() {
                 .decode()
                 .unwrap();
             let pixels = output.pixels();
-            assert_eq!(pixels.format().layout.sample, descriptor.layout.sample);
-            let exact = pixels.facts().depth.unwrap();
+            assert_eq!(
+                pixels.format().layout().sample(),
+                descriptor.layout().sample()
+            );
+            let exact = pixels.attached_claims().depth.unwrap();
             assert_eq!(exact.color_bits(), 1);
             assert!(holds_for(exact.color_bits(), &pixels));
         }
@@ -74,23 +77,23 @@ fn float_output_has_no_integer_grid_claim() {
     )
     .unwrap()
     .pixels;
-    assert_eq!(pixels.format().layout.sample, SampleType::F32);
-    assert_eq!(pixels.facts().depth, None);
+    assert_eq!(pixels.format().layout().sample(), SampleType::F32);
+    assert_eq!(pixels.attached_claims().depth, None);
 }
 
 #[cfg(feature = "encode")]
 #[test]
 fn lossless_deep_samples_do_not_inherit_a_coarser_grid() {
-    use zencodec::encode::{EncodeJob, EncoderConfig};
+    use zencodec::encode::{EncodeJob, EncoderConfig, Fidelity};
     use zenpixels::PixelView;
     for descriptor in [PixelFormat::RGB16_SRGB, PixelFormat::RGBA16_SRGB] {
-        let channels = descriptor.layout.channels();
+        let channels = descriptor.layout().channels();
         let bytes: Vec<u8> = (0..8 * 4 * channels)
             .flat_map(|i| [0u16, 65, 32768, 65535][i % 4].to_ne_bytes())
             .collect();
         let slice = PixelView::new(&bytes, 8, 4, 8 * channels * 2, &descriptor).unwrap();
         let encoded = zenjxl::JxlEncoderConfig::new()
-            .with_lossless(true)
+            .with_fidelity(Fidelity::Lossless)
             .job()
             .encode(slice)
             .unwrap();
@@ -111,9 +114,9 @@ fn lossless_deep_samples_do_not_inherit_a_coarser_grid() {
                 .as_ref(),
             bytes.as_slice()
         );
-        let exact = native.pixels.facts().depth.unwrap();
+        let exact = native.pixels.attached_claims().depth.unwrap();
         assert_eq!(exact.color_bits(), 16);
-        if descriptor.layout.order.has_alpha_slot() {
+        if descriptor.layout().order().has_alpha_slot() {
             assert_eq!(exact.alpha_bits(), 1);
         }
         assert!(holds_for(exact.color_bits(), &native.pixels.as_view()));
@@ -121,7 +124,7 @@ fn lossless_deep_samples_do_not_inherit_a_coarser_grid() {
 }
 
 fn holds_for(bits: u8, view: &zenpixels::PixelView<'_>) -> bool {
-    let storage = view.format().layout.sample.bits();
+    let storage = view.format().layout().sample().bits();
     let wide = (1u32 << storage) - 1;
     let narrow = (1u32 << bits) - 1;
     (0..view.height()).all(|y| {

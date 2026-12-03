@@ -15,7 +15,7 @@ extern crate alloc;
 
 whereat::define_at_crate_info!();
 
-// Allocation helpers honoring `zencodec::AllocPreference` per call site —
+// Allocation helpers honoring `zencodec::resources::AllocPreference` per call site —
 // used only by the decode path (the untrusted output buffers).
 #[cfg(feature = "decode")]
 mod alloc_util;
@@ -85,6 +85,7 @@ pub use jxl_encoder::convenience::{
 #[cfg(all(feature = "zencodec", feature = "encode"))]
 pub use codec::{
     GainMapData, JxlAnimationFrameEncoder, JxlEncodeJob, JxlEncoder, JxlEncoderConfig,
+    JxlRowEncoder,
 };
 
 // Resolved-plan introspection (JxlEncoderConfig::resolve_plan). Same

@@ -1,5 +1,7 @@
 #![cfg(all(feature = "encode", feature = "decode", feature = "zencodec"))]
-use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
+use zencodec::encode::{
+    EncodeDeclaration, EncodeJob, Encoder, EncoderConfig, Fidelity, RowEncoder,
+};
 use zenjxl::{JxlDecoderConfig, JxlEncoderConfig};
 use zenpixels::{PixelFormat, PixelView};
 
@@ -13,7 +15,11 @@ fn jxl_admits_declared_rows_and_preserves_padded_input() {
         let data: Vec<u8> = (0..96).map(|n| (n * 13) as u8).collect();
         let image = || PixelView::new(&data, 5, 4, 24, &desc).unwrap();
         for lossless in [true, false] {
-            let cfg = JxlEncoderConfig::new().with_lossless(lossless);
+            let cfg = if lossless {
+                JxlEncoderConfig::new().with_fidelity(Fidelity::Lossless)
+            } else {
+                JxlEncoderConfig::new()
+            };
             let expected = cfg
                 .clone()
                 .job()
@@ -22,13 +28,15 @@ fn jxl_admits_declared_rows_and_preserves_padded_input() {
                 .encode(image())
                 .unwrap()
                 .into_vec();
-            let mut enc = cfg.clone().job().encoder().unwrap();
-            assert!(enc.begin(0, 4, desc.clone()).is_err());
-            assert_eq!(
-                enc.begin(5, 4, desc.clone()).unwrap(),
-                zencodec::encode::OutputTiming::AT_FINISH
+            assert!(
+                cfg.clone()
+                    .job()
+                    .row_encoder(&EncodeDeclaration::new(0, 4, desc.clone()))
+                    .is_err()
             );
-            assert!(enc.begin(5, 4, desc.clone()).is_err());
+            let decl = EncodeDeclaration::new(5, 4, desc.clone());
+            let mut enc = cfg.clone().job().row_encoder(&decl).unwrap();
+            assert_eq!(enc.plan().timing, zencodec::encode::OutputTiming::AT_FINISH);
             assert!(
                 enc.push_rows(PixelView::new(&data, 4, 1, 24, &desc).unwrap())
                     .is_err()
@@ -42,23 +50,10 @@ fn jxl_admits_declared_rows_and_preserves_padded_input() {
                     .is_err()
             );
             assert_eq!(enc.finish().unwrap().into_vec(), expected);
-            let mut enc = cfg.clone().job().encoder().unwrap();
-            enc.begin(5, 4, desc.clone()).unwrap();
+            let mut enc = cfg.clone().job().row_encoder(&decl).unwrap();
             enc.push_rows(PixelView::new(&data, 5, 1, 24, &desc).unwrap())
                 .unwrap();
             assert!(enc.finish().is_err());
-            let mut enc = cfg.clone().job().encoder().unwrap();
-            enc.begin(5, 4, desc.clone()).unwrap();
-            assert!(enc.encode(image()).is_err());
-            let mut enc = cfg.clone().job().encoder().unwrap();
-            enc.begin(5, 4, desc.clone()).unwrap();
-            let mut rgba = data.clone();
-            assert!(
-                enc.encode_in_place(
-                    zenpixels::PixelViewMut::new(&mut rgba, 5, 4, 24, &desc).unwrap()
-                )
-                .is_err()
-            );
             zencodec_testkit::check_streaming_output_honesty(
                 cfg,
                 JxlDecoderConfig::new(),
@@ -96,27 +91,28 @@ fn declared_jxl_keeps_timeout_reasons_at_each_row_boundary() {
     }
     for stage in 0..3 {
         let expired = Arc::new(AtomicBool::new(false));
-        let mut e = JxlEncoderConfig::new()
-            .with_lossless(true)
-            .job()
-            .with_pulse(zencodec::SharedPulse::new(Deadline(expired.clone())))
-            .encoder()
-            .unwrap();
         let desc = PixelFormat::RGB8_SRGB;
-        if stage > 0 {
-            e.begin(1, 1, desc.clone()).unwrap();
-        }
-        if stage > 1 {
-            e.push_rows(PixelView::new(&[1, 2, 3], 1, 1, 3, &desc).unwrap())
-                .unwrap();
-        }
-        expired.store(true, Ordering::Relaxed);
-        let err = match stage {
-            0 => e.begin(1, 1, desc.clone()).unwrap_err(),
-            1 => e
-                .push_rows(PixelView::new(&[1, 2, 3], 1, 1, 3, &desc).unwrap())
-                .unwrap_err(),
-            _ => e.finish().unwrap_err(),
+        let decl = EncodeDeclaration::new(1, 1, desc.clone());
+        let job = JxlEncoderConfig::new()
+            .with_fidelity(Fidelity::Lossless)
+            .job()
+            .with_pulse(zencodec::SharedPulse::new(Deadline(expired.clone())));
+        let err = if stage == 0 {
+            expired.store(true, Ordering::Relaxed);
+            job.row_encoder(&decl).err().unwrap()
+        } else {
+            let mut e = job.row_encoder(&decl).unwrap();
+            if stage > 1 {
+                e.push_rows(PixelView::new(&[1, 2, 3], 1, 1, 3, &desc).unwrap())
+                    .unwrap();
+            }
+            expired.store(true, Ordering::Relaxed);
+            match stage {
+                1 => e
+                    .push_rows(PixelView::new(&[1, 2, 3], 1, 1, 3, &desc).unwrap())
+                    .unwrap_err(),
+                _ => e.finish().unwrap_err(),
+            }
         };
         assert_eq!(
             err.error().category(),

@@ -1,4 +1,4 @@
-//! Exercises `zencodec::GainMapRender` through the `JxlDecodeJob` trait path.
+//! Exercises `zencodec::gainmap::GainMapRender` through the `JxlDecodeJob` trait path.
 //!
 //! `Components` decodes the jhgm gain-map codestream into a
 //! [`zencodec::decode::DecodedGainMap`] (plus the raw `GainMapSource`);
@@ -17,7 +17,7 @@ use zenjxl::JxlDecoderConfig;
 
 /// Encode a small RGB image to a JXL codestream via the zencodec trait path.
 fn encode_codestream(w: u32, h: u32, seed: u8) -> Vec<u8> {
-    use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+    use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _, Fidelity};
     let pixels: Vec<rgb::Rgb<u8>> = (0..w * h)
         .map(|i| {
             let v = ((i as u8).wrapping_mul(31)).wrapping_add(seed);
@@ -32,7 +32,7 @@ fn encode_codestream(w: u32, h: u32, seed: u8) -> Vec<u8> {
     )
     .unwrap();
     zenjxl::JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
         .encoder()
         .unwrap()
@@ -42,7 +42,7 @@ fn encode_codestream(w: u32, h: u32, seed: u8) -> Vec<u8> {
 }
 
 /// Container with a `jhgm` gain-map box wrapping the given ISO 21496-1 params.
-fn jhgm_fixture_with(params: &zencodec::gainmap::GainMapParams) -> Vec<u8> {
+fn jhgm_fixture_with(params: &zenmeta::gainmap::IsoGainMapRecord) -> Vec<u8> {
     let base = encode_codestream(16, 16, 7);
     let gain_map_codestream = encode_codestream(8, 8, 101);
 
@@ -52,14 +52,12 @@ fn jhgm_fixture_with(params: &zencodec::gainmap::GainMapParams) -> Vec<u8> {
 fn bundle(
     base: &[u8],
     gain_map_codestream: Vec<u8>,
-    params: &zencodec::gainmap::GainMapParams,
+    params: &zenmeta::gainmap::IsoGainMapRecord,
 ) -> Vec<u8> {
     use zenjxl::{GainMapBundle, append_gain_map_box};
-    let metadata = zencodec::gainmap::serialize_iso21496_fmt(
-        params,
-        zencodec::gainmap::Iso21496Format::JxlJhgm,
-    )
-    .unwrap();
+    let metadata =
+        zenmeta::gainmap::serialize_iso21496_fmt(params, zenmeta::gainmap::Iso21496Format::JxlJhgm)
+            .unwrap();
 
     let bundle = GainMapBundle {
         metadata,
@@ -72,7 +70,7 @@ fn bundle(
 
 /// SDR-base fixture: 2x (1 stop) alternate headroom, real per-channel gain.
 fn jhgm_fixture() -> Vec<u8> {
-    let mut params = zencodec::gainmap::GainMapParams::default();
+    let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.alternate_hdr_headroom = 1.0; // log2 → 2x peak; base 0.0 → BaseIsSdr
     for ch in &mut params.channels {
         ch.max = 1.0; // log2 → up to 2x gain where the map is at full scale
@@ -100,7 +98,7 @@ fn components_surfaces_decoded_gain_map() {
     let data = jhgm_fixture();
     let out = JxlDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::Components)
+        .with_gain_map_render(zencodec::gainmap::GainMapRender::Components)
         .decoder(data.as_slice().into(), &[])
         .unwrap()
         .decode()
@@ -118,7 +116,7 @@ fn components_surfaces_decoded_gain_map() {
     assert_eq!(dgm.pixels.width(), 8);
     assert_eq!(dgm.pixels.height(), 8);
     assert!(
-        (dgm.metadata.params.alternate_hdr_headroom - 1.0).abs() < 1e-3,
+        (dgm.metadata.params.alternate_hdr_headroom().to_f64() - 1.0).abs() < 1e-3,
         "ISO 21496-1 headroom must round-trip"
     );
 }
@@ -135,7 +133,7 @@ fn reconstruct_downgrades_to_components() {
     let data = jhgm_fixture();
     let out = JxlDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::gainmap::GainMapRender::ReconstructHdr {
             target_headroom: None,
         })
         .decoder(data.as_slice().into(), &[])
@@ -181,7 +179,7 @@ fn gray_gain(w: u32, h: u32, codes: &[u8]) -> Vec<u8> {
 #[cfg(feature = "reconstruct-hdr")]
 fn render(
     data: &[u8],
-    mode: zencodec::GainMapRender,
+    mode: zencodec::gainmap::GainMapRender,
     hint: zencodec::OrientationHint,
 ) -> Result<zencodec::decode::DecodeOutput, whereat::At<zencodec::CodecError>> {
     JxlDecoderConfig::new()
@@ -195,7 +193,7 @@ fn render(
 #[cfg(feature = "reconstruct-hdr")]
 fn assert_f32_rows(out: &zencodec::decode::DecodeOutput, expected: &[f32]) {
     assert_eq!(
-        out.pixels().format().layout.sample,
+        out.pixels().format().layout().sample(),
         zenpixels::SampleType::F32
     );
     let bytes: Vec<_> = expected.iter().flat_map(|v| v.to_ne_bytes()).collect();
@@ -206,7 +204,8 @@ fn assert_f32_rows(out: &zencodec::decode::DecodeOutput, expected: &[f32]) {
 #[cfg(feature = "reconstruct-hdr")]
 #[test]
 fn reconstructs_mono_gain_using_all_three_iso_records() {
-    use zencodec::{GainMapRender, Orientation, OrientationHint};
+    use zencodec::gainmap::GainMapRender;
+    use zencodec::{Orientation, OrientationHint};
     assert!(JxlDecoderConfig::capabilities().reconstructs_hdr());
     let src = [0.5, 0.25, 0.75, 0.25, 0.5, 0.25];
     let base = linear_base(
@@ -216,7 +215,7 @@ fn reconstructs_mono_gain_using_all_three_iso_records() {
         jxl_encoder::Primaries::Srgb,
         Orientation::Identity,
     );
-    let mut params = zencodec::gainmap::GainMapParams::default();
+    let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.alternate_hdr_headroom = 2.0;
     for (ch, (gain, base_offset, alternate_offset)) in params.channels.iter_mut().zip([
         (1.0, 0.125, 0.25),
@@ -233,7 +232,10 @@ fn reconstructs_mono_gain_using_all_three_iso_records() {
     let gain = components
         .extras::<zencodec::decode::DecodedGainMap>()
         .unwrap();
-    assert_eq!(gain.metadata.params.iso_channel_count(), Some(3));
+    assert!(matches!(
+        gain.metadata.params.channels(),
+        zenpixels::GainMapChannels::PerChannel(_)
+    ));
     assert_eq!(gain.pixels.as_view().row(0), &[0, 255]);
     let zero = render(
         &bytes,
@@ -265,31 +267,30 @@ fn reconstructs_mono_gain_using_all_three_iso_records() {
 #[cfg(feature = "reconstruct-hdr")]
 #[test]
 fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
-    use zencodec::{Cicp, GainMapRender, OrientationHint};
-    use zenpixels::{ContentLightLevel, PixelFormat, Primaries, Transfer};
+    use zencodec::gainmap::GainMapRender;
+    use zencodec::{Cicp, OrientationHint};
+    use zenpixels::{ContentLightLevel, PixelFormat};
     let values = [17u16, 32771, 60117, 64003, 9181, 1029];
     let rows: Vec<_> = values.into_iter().flat_map(u16::to_ne_bytes).collect();
     let pq = Cicp::new(9, 16, 0, true);
     let cll = ContentLightLevel::new(1700, 601);
     let mastering = zenpixels::hdr::MasteringDisplay::HDR10_REFERENCE;
-    let spec = PixelFormat::RGB16_SRGB
-        .with_primaries(Primaries::Bt2020)
-        .with_transfer(Transfer::Pq);
+    let spec = PixelFormat::RGB16_BT2100_PQ;
     let pixels = zenpixels::PixelView::new(&rows, 2, 1, 12, &spec).unwrap();
-    use zencodec::encode::{EncodeJob as _, EncoderConfig as _};
+    use zencodec::encode::{EncodeJob as _, EncoderConfig as _, Fidelity};
     let base = zenjxl::JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
-        .with_unfiltered_metadata(
-            zencodec::Metadata::none()
+        .with_unfiltered_metadata(zenmeta::metadata::filter(
+            &zencodec::Metadata::none()
                 .with_cicp(pq)
                 .with_content_light_level(cll)
-                .with_mastering_display(mastering)
-                .filtered(&zencodec::MetadataPolicy::PreserveExact),
-        )
+                .with_mastering_display(mastering),
+            &zencodec::MetadataPolicy::PreserveExact,
+        ))
         .encode(pixels)
         .unwrap();
-    let mut params = zencodec::gainmap::GainMapParams::default();
+    let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.base_hdr_headroom = 2.0;
     let data = bundle(base.data(), gray_gain(2, 1, &[9, 239]), &params);
     let base_only = render(&data, GainMapRender::BaseOnly, OrientationHint::Preserve).unwrap();
@@ -306,10 +307,18 @@ fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
         assert_eq!(output.pixels().row(0), base_only.pixels().row(0));
         assert_eq!(output.pixels().format(), base_only.pixels().format());
         assert_eq!(
-            output.pixels().facts().depth,
-            base_only.pixels().facts().depth
+            output.pixels().attached_claims().depth,
+            base_only.pixels().attached_claims().depth
         );
-        assert_eq!(output.pixels().facts().depth.unwrap().color_bits(), 16);
+        assert_eq!(
+            output
+                .pixels()
+                .attached_claims()
+                .depth
+                .unwrap()
+                .color_bits(),
+            16
+        );
         assert_eq!(output.info().source_color.cicp, Some(pq));
         assert_eq!(output.pixels().hdr(), base_only.pixels().hdr());
         assert_eq!(output.pixels().hdr().content_light_level, Some(cll));
@@ -329,7 +338,7 @@ fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
     );
     assert_eq!(
         lower.unwrap_err().error().category(),
-        zencodec::ErrorCategory::Request(zencodec::RequestError::Unsupported(
+        zencodec::ErrorCategory::Request(zencodec::errors::RequestError::Unsupported(
             zencodec::UnsupportedOperation::DecodePolicy
         )),
     );
@@ -339,7 +348,8 @@ fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
 #[cfg(feature = "reconstruct-hdr")]
 #[test]
 fn rgba_gain_preserves_alpha_and_registered_samples() {
-    use zencodec::{GainMapRender, Orientation, OrientationHint};
+    use zencodec::gainmap::GainMapRender;
+    use zencodec::{Orientation, OrientationHint};
     let samples = [
         [0.25, 0.5, 0.75, 0.125],
         [0.625, 0.125, 0.25, 0.25],
@@ -354,7 +364,7 @@ fn rgba_gain_preserves_alpha_and_registered_samples() {
         Orientation::Rotate90,
     );
     let gain_codes = [0, 255, 255, 255];
-    let mut params = zencodec::gainmap::GainMapParams::default();
+    let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.alternate_hdr_headroom = 1.0;
     for ch in &mut params.channels {
         ch.max = 1.0;
@@ -406,8 +416,9 @@ fn rgba_gain_preserves_alpha_and_registered_samples() {
 #[test]
 fn measured_hdr_envelope_survives_native_encode() {
     use jxl_encoder::{ColorEncoding, LosslessConfig, PixelLayout, Primaries};
-    use zencodec::encode::{EncodeJob as _, EncoderConfig as _};
-    use zencodec::{GainMapRender, OrientationHint};
+    use zencodec::OrientationHint;
+    use zencodec::encode::{EncodeJob as _, EncoderConfig as _, Fidelity};
+    use zencodec::gainmap::GainMapRender;
     let mut p3 = ColorEncoding::srgb();
     p3.primaries = Primaries::P3;
     let base = LosslessConfig::default()
@@ -415,7 +426,7 @@ fn measured_hdr_envelope_survives_native_encode() {
         .with_color_encoding(p3)
         .encode(&[255, 0, 0, 0, 255, 0])
         .unwrap();
-    let mut params = zencodec::gainmap::GainMapParams::default();
+    let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.alternate_hdr_headroom = 2.0;
     for ch in &mut params.channels {
         ch.max = 1.0;
@@ -446,12 +457,12 @@ fn measured_hdr_envelope_survives_native_encode() {
         Some(zenpixels::DiffuseWhite::BT2408)
     );
     let native = zenjxl::JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
-        .with_unfiltered_metadata(
-            zencodec::Metadata::from(full.info())
-                .filtered(&zencodec::MetadataPolicy::PreserveExact),
-        )
+        .with_unfiltered_metadata(zenmeta::metadata::filter(
+            &zencodec::Metadata::from(full.info()),
+            &zencodec::MetadataPolicy::PreserveExact,
+        ))
         .encode(full.pixels())
         .unwrap();
     assert_eq!(
@@ -482,7 +493,7 @@ fn components_on_plain_jxl_is_clean() {
     let data = encode_codestream(16, 16, 3);
     let out = JxlDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::Components)
+        .with_gain_map_render(zencodec::gainmap::GainMapRender::Components)
         .decoder(data.as_slice().into(), &[])
         .unwrap()
         .decode()
@@ -494,7 +505,8 @@ fn components_on_plain_jxl_is_clean() {
 #[cfg(feature = "reconstruct-hdr")]
 #[test]
 fn reconstructs_the_stored_gain_grid_before_correcting_orientation() {
-    use zencodec::{GainMapRender, Orientation, OrientationHint};
+    use zencodec::gainmap::GainMapRender;
+    use zencodec::{Orientation, OrientationHint};
     use zenjxl::{GainMapBundle, append_gain_map_box};
     let initial = jhgm_fixture();
     let bundle: GainMapBundle = zenjxl::decode(&initial, None, &[])

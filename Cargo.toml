@@ -19,7 +19,7 @@ include = [
 ]
 
 [dependencies]
-zenmeta = { version = "0.2.0", default-features = false, features = ["rewrite"], optional = true }
+zenmeta = { version = "0.1.0", default-features = false, optional = true }
 thiserror = { version = "2.0.21", default-features = false }
 whereat = { version = "0.1.5"}
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"] }
@@ -28,7 +28,7 @@ enough = "0.4.5"
 # Native collection F32 payloads retain word alignment while borrowing bytes.
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"], optional = true }
 # Shared optional-Pulse contract; paired releases resolve through the root patches.
-zencodec = { version = ">=0.3.0, <0.5.0" }
+zencodec = { version = ">=0.2.0, <0.4.0" }
 zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["icc", "rgb"] }
 # Pixel orientation, HDR measurements, and export ICC profiles for the adapter.
 zenpixels-convert = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
@@ -41,27 +41,25 @@ jxl-encoder = { version = "0.4.0", optional = true, default-features = false, fe
 zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 # Gain-map application for GainMapRender::ReconstructHdr (reconstruct-hdr
 # feature). Pure gain-map math; jhgm ISO 21496-1 parameter parsing comes
-# from zencodec. f16 output is an explicit opt-in on the strided 0.6 API.
+# from zenmeta. f16 output is an explicit opt-in on the strided 0.6 API.
 ultrahdr-core = { version = "0.6.0", optional = true, default-features = false, features = ["std", "f16"] }
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
 
 # Unpublished paired contract and native backends, pinned for reproducible CI.
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
-zenpng = { git = "https://github.com/imazen/zenpng", rev = "d00977dd5d3cfe275dee3656404229972783e99d" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "631855c61db6e84e8cb574644f8fe265e8632b25" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "8d61688b2eb5166834732661e77d21e5fed9524d" }
-zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "743d97a78529f4b60ed933cbab026bb3020d8474" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "77b3532d76e7486e32e5f1bfbfa27b0531e5d064" }
+zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "0a2d8858a4aa4e13e06b9e9e4f512bf86df44388" }
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e1c366b089b29511ef66f1b5af5d9e208dbff5d1" }
-zenflate = { git = "https://github.com/imazen/zenflate", rev = "7270e38faca9cdbae793938fa229d40ac4fe4c39" }
-butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "cd9f0c2fcf03c0e85e4ef77ab29072488b4e62b5" }
+butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
 garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
 linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
 
 [dev-dependencies]
 # Raw-frame capture + lazy symbolization for the per-site allocation profiler
@@ -70,7 +68,7 @@ zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "969ddd62
 # on stable; resolution happens once at exit.
 backtrace = "0.3.76"
 # Conformance helpers use the same shared contract as the codec.
-zencodec-testkit = { version = ">=0.3.0, <0.5.0" }
+zencodec-testkit = { version = ">=0.2.0, <0.4.0" }
 # Concrete `enough::Stop` token for the README cancellation example
 # (tests/readme_examples.rs compiles the documented snippets).
 almost-enough = "0.4.5"
@@ -82,15 +80,15 @@ moxcms = { version = ">=0.8.1, <0.10" }
 # SSIMULACRA2 scoring for the sweep-validation harness
 # (examples/sweep_validate.rs).
 fast-ssim2 = "0.8.2"
-# Corpus loading (CID22-512) + synthetic generators for the same harness.
-# Test data helpers share the exact native JPEG revision above.
-zenjpeg-bench-utils = { git = "https://github.com/imazen/zenjpeg", rev = "743d97a78529f4b60ed933cbab026bb3020d8474", default-features = false }
+# Pure-Rust PNG loading for example harnesses (sweep_validate, proxy_policy_sweep,
+# fleetbench_repro) without pulling legacy zencodec/zenpixels dev edges.
+png = "0.18"
 
 [features]
 # Checked image collections; separate from metadata inventory and legacy decode jobs.
 collections = ["decode", "zencodec", "dep:bytemuck"]
 # Metadata rewriting does not require pixel decoding, encoding, or inventory.
-metadata-rewrite = ["dep:zenmeta"]
+metadata-rewrite = ["dep:zenmeta", "zenmeta/rewrite", "zenmeta/gainmap"]
 default = ["encode", "decode"]
 # Container inventory is optional; ordinary metadata decode stays available.
 inventory = ["zencodec", "decode"]
@@ -122,9 +120,10 @@ jpeg-lossy = ["encode", "decode", "jxl-encoder/jpeg-reencoding", "dep:zenjpeg", 
 # escape hatch may change without semver bumps.
 __expert = ["encode", "jxl-encoder/__expert"]
 # Enable zencodec trait integration. Pulls zenpixels-convert for the decode
-# adapter's OrientationHint baking (`orient::apply_orientation`); zencodec
-# itself is a non-optional dep, so this flag only toggles the trait-impl code.
-zencodec = ["dep:zenpixels-convert"]
+# adapter's OrientationHint baking (`orient::apply_orientation`) and zenmeta
+# for ISO 21496-1 jhgm gain-map parsing; zencodec itself is a non-optional dep,
+# so this flag only toggles the trait-impl code.
+zencodec = ["dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
 # Native HDR reconstruction for `GainMapRender::ReconstructHdr` (zencodec
 # adapter): SDR-base jhgm bundles get the gain map applied via ultrahdr-core
 # (linear f32/f16 output + CLL/MDCV envelope); HDR-base bundles return the

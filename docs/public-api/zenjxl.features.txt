@@ -10,23 +10,23 @@
 ## summary
 #
 #   pub modules                                 3
-#   pub types (struct/enum/trait/alias)        16
+#   pub types (struct/enum/trait/alias)        17
 #   pub consts/statics                          1
 #   free functions                              6
 #   inherent methods                           15
 #   struct fields                              16
 #   enum variants                               8
-#   trait roster entries (type × trait)        36
+#   trait roster entries (type × trait)        37
 #   auto-trait-complete types                  10
-#   auto-trait exceptions                       5
+#   auto-trait exceptions                       6
 #
 # per-module pub lines:
-#   (root)                           26
+#   (root)                           27
 #   collection                       12
 #   jpeg_lossy                       26
 #   metadata                          1
 
-## items (65 lines)
+## items (66 lines)
 
 pub mod collection
 pub struct collection::JxlCollectionConfig
@@ -93,8 +93,9 @@ pub fn JxlEncoderConfig::validate(&self) -> core::result::Result<(), ValidationE
 pub fn JxlEncoderConfig::with_distance(self, f32) -> Self
 pub fn JxlEncoderConfig::with_gain_map(self, alloc::vec::Vec<u8>) -> Self
 pub fn JxlEncoderConfig::with_noise(self, bool) -> Self
+pub struct JxlRowEncoder
 
-## trait impls (14 types)
+## trait impls (15 types)
 
 GainMapData: Clone, Debug
 JxlAnimationFrameDecoder: zencodec::traits::decoder::AnimationFrameDecoder
@@ -105,6 +106,7 @@ JxlDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::DecoderConf
 JxlEncodeJob: zencodec::traits::encoding::EncodeJob
 JxlEncoder: zencodec::traits::encoder::Encoder
 JxlEncoderConfig: Clone, Debug, Default, zencodec::traits::encoding::EncoderConfig
+JxlRowEncoder: zencodec::traits::encoder::RowEncoder
 collection::JxlCollectionConfig: Clone, Copy, Debug, zencodec::collection::factory::CollectionFactory
 collection::JxlRawLayer: Clone, Debug
 jpeg_lossy::InferredMetric: Clone, Copy, Debug, Eq, PartialEq
@@ -119,3 +121,4 @@ JxlDecodeJob: !RefUnwindSafe !UnwindSafe
 JxlDecoder<'a>: !RefUnwindSafe !UnwindSafe
 JxlEncodeJob: !RefUnwindSafe !UnwindSafe
 JxlEncoder: !RefUnwindSafe !UnwindSafe
+JxlRowEncoder: !RefUnwindSafe !UnwindSafe

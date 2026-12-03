@@ -8,7 +8,7 @@
 
 #![cfg(all(feature = "zencodec", feature = "encode", feature = "decode"))]
 
-use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _, Fidelity};
 use zenjxl::{JxlDecoderConfig, JxlEncoderConfig};
 
 /// A small valid lossless JXL codestream, produced via the zencodec trait path.
@@ -28,7 +28,7 @@ fn valid_jxl() -> Vec<u8> {
     )
     .expect("pixel buffer");
     JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
         .encoder()
         .expect("encoder")

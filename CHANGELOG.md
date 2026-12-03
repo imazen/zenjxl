@@ -110,9 +110,9 @@
 
 ### Fixed (colour and Exif on encode)
 
-- CICP-to-JXL color encoding uses Relative rendering intent, the spec default, including Display P3 and PQ. This changes the header policy only; it adds no metadata plumbing or public API (`586952a5`).
+- CICP-to-JXL color encoding uses Relative rendering intent, the spec default, including Display P3 and PQ. This changes the header policy only; it adds no metadata plumbing or public API (`bbfc7a0b`).
 
-- Animation Exif and XMP go in libjxl's box order: between the codestream header (the first `jxlp` box) and the frames, with no box after them; a 16-bit lossless animation's level-10 container is no longer nested inside a `jxlc` box. The adapter calls `jxl_encoder::wrap_in_container` instead of a local copy. Test: `animation_exif_xmp_roundtrip` (`2b10bb7b`).
+- Animation Exif and XMP go in libjxl's box order: between the codestream header (the first `jxlp` box) and the frames, with no box after them; a 16-bit lossless animation's level-10 container is no longer nested inside a `jxlc` box. The adapter calls `jxl_encoder::wrap_in_container` instead of a local copy. Test: `animation_exif_xmp_roundtrip` (`c4715a1a`).
 - PQ, HLG and wide-gamut pixels encoded with no colour metadata were tagged sRGB: the encoder read only `Metadata`. It now falls back to the pixel descriptor's colour when the metadata describes none and the descriptor says something the JXL default doesn't. Test: `hdr_and_wide_gamut_descriptors_are_signalled_without_metadata`.
 - An EXIF blob in JPEG APP1 form (`Exif\0\0` + TIFF) went into the Exif box verbatim. The prefix is now stripped on the still and animation paths. Test: `a_jpeg_exif_prefix_is_not_boxed`.
 
@@ -164,7 +164,7 @@
   retain InventoryParts rather than being labeled as memory limits.
 - Preserve cancellation through nested gain-map header scans, including
   one-shot timeouts on empty and malformed input.
-- Carry PR24's trailing-container poll repair (`43f552ab`): still-image decode
+- Carry PR24's trailing-container poll repair (`12ee9f52`): still-image decode
   now consistently reads trailing Exif/XMP/jhgm. Later copies can replace earlier
   metadata and a surfaced gain map can affect HDR reconstruction or its error.
   Animation and codestream-slack limitations remain documented in INVENTORY.md.
@@ -174,13 +174,13 @@
 
 ### QUEUED BREAKING CHANGES
 - Review-only `JxlCollectionConfig::with_output_storage`, introduced in
-  `7fc16265`, moves to shared `OpenRequest::with_output_storage`. The native
+  `a266a58d`, moves to shared `OpenRequest::with_output_storage`. The native
   factory implements `open_with(CollectionOpenContext)`; its configuration
   is `Copy` again and contains only codec-specific discovery limits.
 - zencodec trait impls' associated `Error` type changed from `At<JxlError>`
   to `At<zencodec::CodecError>` (the envelope, Pattern B) — breaking for code
   that names the trait impls' associated `Error` type. See *Changed* below
-  for the full description (merged as `9b948f4`, PR #16). The package
+  for the full description (merged as `30778c4`, PR #16). The package
   version was already bumped 0.2.1 → 0.3.0 in-tree ahead of release.
 - `JxlError::LimitExceeded` gained a second field: was `LimitExceeded(String)`,
   now `LimitExceeded(String, zencodec::LimitKind)` — breaking for code that
@@ -213,10 +213,10 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
 - **2026-09-05 — jxl-encoder 0.4.0 pin re-verified clean; the "still broken"
   reports were a stale-checkout artifact, not a regression.** Two independent
   zensim-side sessions today (re)reported `zensim-bench` failing to resolve
-  because `zenjxl` pins `jxl-encoder = "^0.3.2"` — the exact symptom `5e9b879`
+  because `zenjxl` pins `jxl-encoder = "^0.3.2"` — the exact symptom `2f72774`
   fixed six days ago. Root cause: this repo's local working copy (the one
   `zensim-bench`'s `[patch.crates-io]` path entry reads off disk) had not been
-  fetched past `f0efd6d` (2026-08-28), eight commits behind `5e9b879`, so the
+  fetched past `ecda4c9` (2026-08-28), eight commits behind `2f72774`, so the
   fix existed on `main@origin` but was invisible to any sibling checkout that
   hadn't advanced. `jj git fetch && jj new main@origin` picks it up; no zenjxl
   code changed. Re-ran the full `just ci` matrix (fmt-check, all 5 clippy
@@ -228,7 +228,7 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
   is the finding.** Recorded because a "no diff" result is indistinguishable
   from "never audited" when someone sweeps the workspace later — a coverage
   audit did in fact flag this crate as having had no dependency pass.
-  (The predecessor commit `682b266` carries this message but landed **empty**;
+  (The predecessor commit `e5d68eb` carries this message but landed **empty**;
   this commit is the content it should have had.)
   - **The lockfile step is a structural no-op.** `Cargo.lock` is gitignored
     here, so there is no committed lock to refresh — CI resolves fresh on every
@@ -332,11 +332,11 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
   change forwards. Tests: `encode_memory_cap_delegates_to_core_estimate`,
   `encode_limits_mapping_forwards_budget_and_alloc_preference`,
   `encode_moderate_memory_budget_succeeds`,
-  `animation_encode_memory_cap_delegates_to_core`. (b3619bc)
+  `animation_encode_memory_cap_delegates_to_core`. (a3dfcad)
 - `proxy_policy_sweep` example gained its missing
   `required-features = ["encode", "__expert"]` declaration — auto-discovery
   was building (and breaking) it on every non-`__expert` `cargo test`.
-  (63339aa)
+  (ec1c3d4)
 
 ### Fixed (build)
 - **Every resolve unbroken after the sibling's jxl-encoder 0.4.0 release-prep
@@ -349,7 +349,7 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
   at 0.3.1; 0.3.2 never shipped). Requirement bumped to `0.4.0` in both
   `[dependencies]` and `[dev-dependencies]`; the path patch stays until
   0.4.0 actually publishes. Same requirement-must-track-the-patched-sibling
-  trap as the zenjxl-decoder `^0.3.10` → `0.4.0` entry below. (5e9b879)
+  trap as the zenjxl-decoder `^0.3.10` → `0.4.0` entry below. (2f72774)
 
   jxl-encoder 0.4.0's API restructure (its #76) also privatized the
   `container`, `heuristics`, `headers`, and `entropy_coding::ans` module
@@ -368,14 +368,14 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
   `wrap_codestream_with_metadata_layout` test, and validated end-to-end by
   the new `animation_exif_xmp_roundtrip` test (animation + EXIF/XMP →
   container → real decode → metadata and both frames intact; that arm was
-  previously untested). (5e9b879)
+  previously untested). (2f72774)
 - **`extract_features_multiaxis` builds on any checkout: absolute-path
-  `zenanalyze` dep replaced** (#19, e3a3d1d). The dev/sweep feature extractor pinned
+  `zenanalyze` dep replaced** (#19, 4f3456d). The dev/sweep feature extractor pinned
   `zenanalyze` by an absolute `/home/lilith/...` path — resolvable on exactly
   one machine, unbuildable anywhere else (another user, another OS, CI). Now
   a registry version (`0.2.0`) supplied through the tool's OWN
   `[patch.crates-io]` git entry, the same shape and reason as the root
-  manifest's entry (1ae0da79): git rather than a sibling path so no checkout
+  manifest's entry (4deac27b): git rather than a sibling path so no checkout
   is required. The tool is a standalone workspace — now explicit via an empty
   `[workspace]` table, like `apidoc/` — so the root's patch table cannot serve
   it; a patch table only applies at the workspace root of the resolving
@@ -493,7 +493,7 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
   `NeedsMoreInput` arms to it, and mapped it to
   `ErrorCategory::Image(ImageError::UnexpectedEof)`. Surfaced by the
   truncation-series check.
-- `JxlError::OutOfMemory` split out from `LimitExceeded` (bug #21, `e9a14bb`):
+- `JxlError::OutOfMemory` split out from `LimitExceeded` (bug #21, `3eb19ac`):
   allocation failures and size-computation overflows (`alloc_util`'s
   `try_reserve_exact` OOM path, `decode::checked_buf_size`'s `checked_mul`
   overflow, `codec.rs`'s RGB-capacity-overflow check) now report
@@ -535,7 +535,7 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
 
 ### Changed
 - **zencodec trait impls return `At<CodecError>` — the envelope (Pattern B)**
-  (PR #16, error-taxonomy, merged as `9b948f4`). All eight `zencodec` trait impls behind the
+  (PR #16, error-taxonomy, merged as `30778c4`). All eight `zencodec` trait impls behind the
   `zencodec` feature (`EncoderConfig` / `EncodeJob` / `Encoder` /
   `AnimationFrameEncoder` / `DecoderConfig` / `DecodeJob` / `Decode` /
   `AnimationFrameDecoder`) now use `type Error = At<zencodec::CodecError>`
@@ -746,7 +746,7 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
   Unknown future modes error. Tests `tests/gain_map_render.rs` build the
   jhgm fixture in-test via jxl-encoder's `hdr-gainmap` (new dev-dep
   feature).
-- zencodec 0.1.21 color-emit + metadata-policy adoption: `resolve_jxl_color` drives the ICC-vs-enum-color decision through `resolve_color_emit`; resolved CICP lowers to the codestream enum `ColorEncoding`; JPEG→JXL `Reencode` recompression preserves the source ICC instead of relabeling sRGB. Deps bumped to published zencodec 0.1.21 / zenpixels 0.2.11; butteraugli lock 0.9.0→0.9.3 (780d45eb).
+- zencodec 0.1.21 color-emit + metadata-policy adoption: `resolve_jxl_color` drives the ICC-vs-enum-color decision through `resolve_color_emit`; resolved CICP lowers to the codestream enum `ColorEncoding`; JPEG→JXL `Reencode` recompression preserves the source ICC instead of relabeling sRGB. Deps bumped to published zencodec 0.1.21 / zenpixels 0.2.11; butteraugli lock 0.9.0→0.9.3 (73d0791b).
 - Native HDR decode signaling: decode-side output descriptors (probe `output_info` and full decode) carry the transfer function and primaries from the codestream CICP — a BT.2100-PQ JXL decodes as a PQ/BT.2020-tagged buffer. This also corrects the blanket `_LINEAR` claim on f32 output: when CICP is present the decoder renders into the signaled encoding for every depth (linear-sRGB float fallback only applies to XYB images with ICC-only profiles). Test `decode_descriptor_carries_cicp_pq_hdr`.
 
 ### Changed
@@ -759,7 +759,7 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
   `resolve_plan()`'s `inert_knobs` instead.
 
 ### Fixed
-- CI: clone the `[patch.crates-io]` siblings (jxl-encoder, zenjpeg) at the paths the patch section names; the old workflow cloned to `../jxl-encoder--expert` and perl-stripped inline path deps, so every job failed manifest resolution since the patch section landed (d630212a). The expert-forwarding red that note originally carried (`lossless_expert_override_propagates_through_zenjxl`, imazen/jxl-encoder#67) was fixed upstream and the test passes — verified locally 2026-06-11 across multiple full-suite runs.
+- CI: clone the `[patch.crates-io]` siblings (jxl-encoder, zenjpeg) at the paths the patch section names; the old workflow cloned to `../jxl-encoder--expert` and perl-stripped inline path deps, so every job failed manifest resolution since the patch section landed (39ac6266). The expert-forwarding red that note originally carried (`lossless_expert_override_propagates_through_zenjxl`, imazen/jxl-encoder#67) was fixed upstream and the test passes — verified locally 2026-06-11 across multiple full-suite runs.
 
 - **`jpeg-lossy` feature: lossy JPEG → JXL recompression closed loop**
   (`zenjxl::jpeg_lossy`). Drives a perceptual-quality **target** by bisecting a
@@ -873,47 +873,47 @@ prior to 0.1.26, so adopting the reshape was not a break of released API.
 
 ### Added
 - `parallel` feature forwards to `jxl-encoder/parallel`, enabling rayon-based
-  per-frame parallelism inside the encoder (c3c1d1e). Previously, callers
+  per-frame parallelism inside the encoder (7229b95). Previously, callers
   could only parallelize across encode calls — now a single high-effort
   encode can saturate multiple cores. Thanks to the `jxl-encoder` crate for
   providing the underlying parallelism.
 - Accept `RGBX8_SRGB` and `BGRX8_SRGB` descriptors in `supported_descriptors()`
   and encode dispatch, stripping the undefined padding byte and routing as
-  `PixelLayout::Rgb8` (b384cbd). Applied across `Encoder::encode`, `push_rows`,
+  `PixelLayout::Rgb8` (ff0cf3e). Applied across `Encoder::encode`, `push_rows`,
   and `AnimationFrameEncoder::push_frame`; round-trips verified against the
   `zenjxl-decoder` path.
 - Surface JXL `ToneMapping.intensity_target` as zencodec
   `ContentLightLevel.max_content_light_level` for HDR-aware downstream code
-  (04556d7, #3). Only reports values above the 255-nit SDR default; leaves
+  (4151b03, #3). Only reports values above the 255-nit SDR default; leaves
   MaxFALL at 0 since JXL has no equivalent signal.
 - Set `ColorAuthority::Cicp` when JXL carries enum (CICP) color encoding with
   `want_icc=false`, so CMS code trusts the structured signaling over the
-  synthesized ICC copy (e03c185, #2).
+  synthesized ICC copy (5e85028, #2).
 
 ### Changed
 - Migrate `ThreadingPolicy` plumbing to the `is_parallel()` helper from
-  `zencodec` 0.1.18 (06b8eb3). Uses `Sequential`/`Parallel` in place of the
+  `zencodec` 0.1.18 (d50c81d). Uses `Sequential`/`Parallel` in place of the
   deprecated `SingleThread`/`Unlimited` variants.
 - Bump `zencodec` to 0.1.13, picking up JP2/DNG/RAW/SVG format detection and
-  the `max_total_pixels` resource limit (6783447).
+  the `max_total_pixels` resource limit (93dcfe6).
 
 ### Fixed
 - Update `policy_to_threads` doc comment to match `jxl-encoder`'s ambient
   rayon pool semantics: `threads=0` means "use the ambient pool" rather than
-  "create a default pool" (778b192). Simplified the `Balanced`/`Unlimited`
+  "create a default pool" (9ab0cab). Simplified the `Balanced`/`Unlimited`
   match arms accordingly.
 
 ### Documentation
 - README: add the `parallel` feature row to the feature table, drop the
   stale `zennode`/`EncodeJxl`/`DecodeJxl` references, and switch shields.io
-  badges to `?style=flat-square` for repo-wide consistency (1caed1d).
+  badges to `?style=flat-square` for repo-wide consistency (03fdacd).
 
 ### Internal
 - Gitignore tooling noise (`.superwork/`, `.claude/`, `.zenbench/`,
   `copter-report/`, profraw/profdata, fuzz logs, `Cargo.toml` backups) and
   exclude dev-only files (`CLAUDE.md`, `CONTEXT-HANDOFF.md`, `.github/`,
-  `justfile`, `fuzz/`) from the published crate package (31a1a6a).
-- `cargo fmt` pass (c4994cf).
+  `justfile`, `fuzz/`) from the published crate package (cbfcdb7).
+- `cargo fmt` pass (2245d3e).
 
 ## 0.1.1 (2026-04-01)
 

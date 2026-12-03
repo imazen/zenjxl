@@ -1,11 +1,11 @@
 //! Emit an animation for independent timing inspection.
 use zencodec::animation::FrameDuration;
-use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _};
+use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _, Fidelity};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os().nth(1).expect("output path required");
     let mut encoder = zenjxl::JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .job()
         .animation_frame_encoder()?;
     for index in 0..3 {
@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             16,
             zenpixels::PixelFormat::RGB8_SRGB,
         )?;
-        encoder.push_frame_timed(pixels.as_view(), FrameDuration::new(1, 30)?, None)?;
+        encoder.push_frame(pixels.as_view(), FrameDuration::new(1, 30)?, None)?;
     }
     std::fs::write(path, encoder.finish(None)?.into_vec())?;
     Ok(())

@@ -27,7 +27,7 @@ const GRAY_SRGB_ALPHA: zenpixels::ColorSpace = zenpixels::ColorSpace::Gray {
     transfer: zenpixels::Transfer::Srgb,
     range: zenpixels::SignalRange::Full,
     alpha: zenpixels::AlphaMode::Straight,
-    white: None,
+    diffuse_white: None,
 };
 
 #[cfg(any(feature = "encode", feature = "decode"))]
@@ -35,7 +35,7 @@ const GRAY_LINEAR_ALPHA: zenpixels::ColorSpace = zenpixels::ColorSpace::Gray {
     transfer: zenpixels::Transfer::Linear,
     range: zenpixels::SignalRange::Full,
     alpha: zenpixels::AlphaMode::Straight,
-    white: None,
+    diffuse_white: None,
 };
 
 #[cfg(any(feature = "encode", feature = "decode"))]
@@ -91,7 +91,7 @@ mod encoding {
     /// the encode paths.
     ///
     /// Returns `Some` when the caller set an explicit memory budget OR a
-    /// non-default [`zencodec::AllocPreference`] — both must reach the core:
+    /// non-default [`zencodec::resources::AllocPreference`] — both must reach the core:
     ///
     /// - `max_memory_bytes` becomes the hard budget for jxl-encoder's
     ///   calibrated `encode_preflight` (size / effort / path / thread-aware):
@@ -111,7 +111,7 @@ mod encoding {
     pub(super) fn to_jxl_encode_limits(
         limits: &Option<ResourceLimits>,
     ) -> Option<jxl_encoder::Limits> {
-        use zencodec::AllocPreference;
+        use zencodec::resources::AllocPreference;
         let l = limits.as_ref()?;
         if l.max_memory_bytes.is_none()
             && l.prefer_fallible_allocations == AllocPreference::CodecDefault
@@ -287,7 +287,7 @@ mod encoding {
 
         /// Set the butteraugli distance directly, bypassing calibration.
         ///
-        /// This overrides any quality set via [`zencodec::encode::EncoderConfig::with_generic_quality`]. Valid
+        /// This overrides any quality set via [`zencodec::encode::EncoderConfig::with_fidelity`]. Valid
         /// range is 0.0 (mathematically lossless) to 25.0 (very low quality).
         /// A distance of 1.0 is visually lossless for most content.
         pub fn with_distance(mut self, distance: f32) -> Self {
@@ -395,6 +395,24 @@ mod encoding {
                 cfg = cfg.with_effort(e.clamp(1, 10) as u8);
             }
             self.mode = JxlEncMode::Lossless(cfg);
+        }
+
+        fn set_generic_quality(mut self, quality: f32) -> Self {
+            self.generic_quality = Some(quality);
+            self.calibrated_quality = Some(calibrated_jxl_quality(quality));
+            if !self.lossless {
+                self.rebuild_lossy();
+            }
+            self
+        }
+
+        fn set_lossless(mut self, lossless: bool) -> Self {
+            self.lossless = lossless;
+            match lossless {
+                true => self.rebuild_lossless(),
+                false => self.rebuild_lossy(),
+            }
+            self
         }
 
         /// Resolve every knob to what the encoder will actually run —
@@ -549,15 +567,6 @@ mod encoding {
             &JXL_ENCODE_CAPS
         }
 
-        fn with_generic_quality(mut self, quality: f32) -> Self {
-            self.generic_quality = Some(quality);
-            self.calibrated_quality = Some(calibrated_jxl_quality(quality));
-            if !self.lossless {
-                self.rebuild_lossy();
-            }
-            self
-        }
-
         fn with_generic_effort(mut self, effort: i32) -> Self {
             self.effort = Some(effort.clamp(1, 10));
             match self.lossless {
@@ -567,31 +576,14 @@ mod encoding {
             self
         }
 
-        fn with_lossless(mut self, lossless: bool) -> Self {
-            self.lossless = lossless;
-            match lossless {
-                true => self.rebuild_lossless(),
-                false => self.rebuild_lossy(),
-            }
-            self
-        }
-
-        fn generic_quality(&self) -> Option<f32> {
-            self.generic_quality
-        }
-
         fn generic_effort(&self) -> Option<i32> {
             self.effort
-        }
-
-        fn is_lossless(&self) -> Option<bool> {
-            Some(self.lossless)
         }
 
         /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively
         /// as JPEG XL allows.
         ///
-        /// - `Lossless` → modular lossless (`with_lossless(true)`).
+        /// - `Lossless` → modular lossless.
         /// - `Lossy(ApproxButteraugli(d))` → **native** VarDCT butteraugli
         ///   distance (`with_distance`, clamped to `0.0..=25.0`).
         /// - `Lossy(CodecSpecificQuality(q))` → the calibrated jxl quality dial.
@@ -605,22 +597,22 @@ mod encoding {
         fn with_fidelity(self, fidelity: zencodec::encode::Fidelity) -> Self {
             use zencodec::encode::{Fidelity, LossyTarget};
             match fidelity {
-                Fidelity::Lossless => self.with_lossless(true),
+                Fidelity::Lossless => self.set_lossless(true),
                 Fidelity::Lossy(LossyTarget::ApproxButteraugli(distance)) => {
-                    self.with_lossless(false).with_distance(distance)
+                    self.set_lossless(false).with_distance(distance)
                 }
                 Fidelity::Lossy(LossyTarget::CodecSpecificQuality(q)) => {
-                    let mut s = self.with_lossless(false);
+                    let mut s = self.set_lossless(false);
                     s.distance_override = None;
-                    s.with_generic_quality(q)
+                    s.set_generic_quality(q)
                 }
                 Fidelity::Lossy(LossyTarget::ApproxSsim2(score)) => {
-                    let mut s = self.with_lossless(false);
+                    let mut s = self.set_lossless(false);
                     s.distance_override = None;
-                    s.with_generic_quality(score)
+                    s.set_generic_quality(score)
                 }
                 // `Fidelity` / `LossyTarget` are `#[non_exhaustive]`.
-                _ => self.with_lossless(false),
+                _ => self.set_lossless(false),
             }
         }
 
@@ -705,6 +697,7 @@ mod encoding {
     impl zencodec::encode::EncodeJob for JxlEncodeJob {
         type Error = At<zencodec::CodecError>;
         type Enc = JxlEncoder;
+        type RowEnc = JxlRowEncoder;
         type AnimationFrameEnc = JxlAnimationFrameEncoder;
 
         fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
@@ -717,6 +710,10 @@ mod encoding {
             self
         }
 
+        fn resource_limits(&self) -> Option<ResourceLimits> {
+            self.limits
+        }
+
         fn with_unfiltered_metadata(mut self, meta: Metadata) -> Self {
             self.metadata = Some(meta);
             self
@@ -725,9 +722,6 @@ mod encoding {
         fn try_set_policy(&mut self, policy: EncodePolicy) -> Result<(), UnsupportedOperation> {
             let mut admitted = EncodePolicy::none();
             admitted.color = policy.color;
-            admitted.embed_icc = policy.embed_icc;
-            admitted.embed_exif = policy.embed_exif;
-            admitted.embed_xmp = policy.embed_xmp;
             // `strict` and any future field added to `EncodePolicy` are not enforced.
             if admitted != policy {
                 return Err(UnsupportedOperation::EncodePolicy);
@@ -751,13 +745,56 @@ mod encoding {
                 policy: self.policy,
                 limits: self.limits,
                 pulse: self.pulse,
-                stream: StreamState::Empty,
-                declaration: None,
                 gain_map: self.config.gain_map.clone(),
                 pixels_color: None,
                 pixels_origin: None,
                 pixels_hdr: HdrMetadata::default(),
             })
+        }
+
+        fn row_encoder(
+            self,
+            declaration: &zencodec::encode::EncodeDeclaration,
+        ) -> Result<JxlRowEncoder, At<zencodec::CodecError>> {
+            let mut encoder = zencodec::encode::EncodeJob::encoder(self)?;
+            (|| -> Result<JxlRowEncoder, At<JxlError>> {
+                encoder.check_row_control()?;
+                declaration
+                    .validate_format()
+                    .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
+                declaration
+                    .validate_exact_depth()
+                    .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
+                let width = declaration.width;
+                let height = declaration.height;
+                let descriptor = &declaration.pixel_format;
+                if width == 0 || height == 0 {
+                    return Err(whereat::at!(JxlError::InvalidInput("empty canvas".into())));
+                }
+                if descriptor.layout().sample() != SampleType::U8
+                    || !matches!(
+                        descriptor.layout().order(),
+                        ChannelOrder::Rgbx | ChannelOrder::Bgrx
+                    )
+                {
+                    JxlEncoder::descriptor_to_layout(descriptor)?;
+                }
+                encoder.check_limits(width, height)?;
+                encoder.pixels_color = Some(descriptor.color().clone());
+                if let Some(pm) = &declaration.pixel_metadata {
+                    encoder.pixels_origin = pm.origin.clone();
+                    encoder.pixels_hdr = pm.hdr;
+                }
+                Ok(JxlRowEncoder {
+                    encoder,
+                    plan: zencodec::encode::EncodePlan::rows(
+                        zencodec::encode::OutputTiming::AT_FINISH,
+                    ),
+                    declaration: (width, height, descriptor.clone()),
+                    stream: StreamState::Empty,
+                })
+            })()
+            .map_err(zencodec::CodecError::of)
         }
 
         fn animation_frame_encoder(
@@ -767,7 +804,6 @@ mod encoding {
             Ok(JxlAnimationFrameEncoder::from_job(
                 mode,
                 self.metadata.as_ref(),
-                &self.policy,
                 self.limits,
                 self.loop_count,
                 self.config.gain_map.clone(),
@@ -791,12 +827,11 @@ mod encoding {
         },
     }
 
-    /// Single-image JPEG XL encoder.
+    /// Single-image one-shot JPEG XL encoder.
     ///
-    /// Supports both one-shot encoding via [`encode()`](zencodec::encode::Encoder::encode)
-    /// and incremental row-level encoding via
-    /// [`push_rows()`](zencodec::encode::Encoder::push_rows) +
-    /// [`finish()`](zencodec::encode::Encoder::finish).
+    /// Implements [`zencodec::encode::Encoder`]. For incremental row-level
+    /// encoding, use [`JxlEncodeJob::row_encoder`](zencodec::encode::EncodeJob::row_encoder)
+    /// which returns a [`JxlRowEncoder`].
     pub struct JxlEncoder {
         mode: JxlEncMode,
         metadata: Option<Metadata>,
@@ -804,8 +839,6 @@ mod encoding {
         limits: Option<ResourceLimits>,
         /// The job's control; the native encoder polls it for cancellation.
         pulse: Option<zencodec::SharedPulse>,
-        stream: StreamState,
-        declaration: Option<(u32, u32, PixelFormat)>,
         gain_map: Option<Arc<GainMapData>>,
         /// The colour the pixel descriptor states, for when the metadata
         /// describes none.
@@ -814,20 +847,19 @@ mod encoding {
         pixels_hdr: HdrMetadata,
     }
 
+    /// Started row-level JPEG XL encoder implementing [`zencodec::encode::RowEncoder`].
+    pub struct JxlRowEncoder {
+        encoder: JxlEncoder,
+        plan: zencodec::encode::EncodePlan,
+        declaration: (u32, u32, PixelFormat),
+        stream: StreamState,
+    }
+
     impl JxlEncoder {
         fn check_row_control(&self) -> Result<(), At<JxlError>> {
             if let Some(pulse) = &self.pulse {
                 enough::Stop::check(pulse)
                     .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
-            }
-            Ok(())
-        }
-
-        fn check_one_shot(&self) -> Result<(), At<JxlError>> {
-            if self.declaration.is_some() || !matches!(self.stream, StreamState::Empty) {
-                return Err(whereat::at!(JxlError::InvalidState(
-                    "one-shot encode after row admission".into()
-                )));
             }
             Ok(())
         }
@@ -884,14 +916,10 @@ mod encoding {
             }
             if let Some(meta) = &self.metadata {
                 metadata = metadata.with_orientation(meta.orientation);
-                if self.policy.resolve_exif(true)
-                    && let Some(exif) = &meta.exif
-                {
+                if let Some(exif) = &meta.exif {
                     metadata = metadata.with_exif(exif.strip_prefix(b"Exif\0\0").unwrap_or(exif));
                 }
-                if self.policy.resolve_xmp(true)
-                    && let Some(xmp) = &meta.xmp
-                {
+                if let Some(xmp) = &meta.xmp {
                     metadata = metadata.with_xmp(xmp);
                 }
             }
@@ -914,7 +942,9 @@ mod encoding {
             &self,
             layout: PixelLayout,
         ) -> Result<JxlColorCarrier<'_>, At<JxlError>> {
-            use zencodec::{ColorAuthority, ColorEmitPolicy, IccDisposition, SourceColor};
+            use zencodec::SourceColor;
+            use zencodec::color::{ColorEmitPolicy, IccDisposition, resolve_color_emit};
+            use zencodec::decode::ColorAuthority;
             use zenpixels_convert::icc_profiles::SynthesizedIcc;
 
             let gray = Self::layout_is_gray(layout);
@@ -966,13 +996,13 @@ mod encoding {
             } else if let ColorSpace::Icc { profile, .. } = &color {
                 source = source.with_icc_profile(profile.clone());
             }
-            if let ColorSpace::Rgb { white, .. }
-            | ColorSpace::RgbCustom { white, .. }
-            | ColorSpace::Gray { white, .. } = &mut color
+            if let ColorSpace::Rgb { diffuse_white, .. }
+            | ColorSpace::RgbCustom { diffuse_white, .. }
+            | ColorSpace::Gray { diffuse_white, .. } = &mut color
             {
                 // The luminance envelope belongs to the HDR metadata, not to the
                 // CICP tuple used by the codestream color encoding.
-                *white = None;
+                *diffuse_white = None;
             }
             if source.cicp.is_none() {
                 source.cicp = color.to_cicp_lossy();
@@ -984,14 +1014,10 @@ mod encoding {
                 return Ok(JxlColorCarrier::Default);
             }
 
-            let mut caps = JXL_ENCODE_CAPS.clone();
-            if !self.policy.resolve_icc(true) {
-                caps = caps.with_icc(false);
-            }
-            let plan = zencodec::resolve_color_emit(
+            let plan = resolve_color_emit(
                 &source,
                 &color,
-                &caps,
+                &JXL_ENCODE_CAPS,
                 self.policy.resolve_color(ColorEmitPolicy::Balanced),
             )
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
@@ -1216,38 +1242,10 @@ mod encoding {
             JxlError::from(op).into()
         }
 
-        fn begin(
-            &mut self,
-            width: u32,
-            height: u32,
-            descriptor: PixelFormat,
-        ) -> Result<zencodec::encode::OutputTiming, Self::Error> {
-            (|| -> Result<_, At<JxlError>> {
-                self.check_one_shot()?;
-                self.check_row_control()?;
-                if width == 0 || height == 0 {
-                    return Err(whereat::at!(JxlError::InvalidInput("empty canvas".into())));
-                }
-                if descriptor.layout().sample() != SampleType::U8
-                    || !matches!(
-                        descriptor.layout().order(),
-                        ChannelOrder::Rgbx | ChannelOrder::Bgrx
-                    )
-                {
-                    Self::descriptor_to_layout(&descriptor)?;
-                }
-                self.check_limits(width, height)?;
-                self.declaration = Some((width, height, descriptor));
-                Ok(zencodec::encode::OutputTiming::AT_FINISH)
-            })()
-            .map_err(zencodec::CodecError::of)
-        }
-
         fn encode(
             mut self,
             pixels: PixelView<'_>,
         ) -> Result<EncodeOutput, At<zencodec::CodecError>> {
-            self.check_one_shot().map_err(zencodec::CodecError::of)?;
             self.pixels_color = Some(pixels.format().color().clone());
             self.pixels_origin = pixels.origin().cloned();
             self.pixels_hdr = pixels.hdr();
@@ -1304,6 +1302,18 @@ mod encoding {
             })()
             .map_err(zencodec::CodecError::of)
         }
+    }
+
+    impl zencodec::encode::RowEncoder for JxlRowEncoder {
+        type Error = At<zencodec::CodecError>;
+
+        fn reject(op: UnsupportedOperation) -> At<zencodec::CodecError> {
+            JxlError::from(op).into()
+        }
+
+        fn plan(&self) -> &zencodec::encode::EncodePlan {
+            &self.plan
+        }
 
         fn push_rows(&mut self, rows: PixelView<'_>) -> Result<(), At<zencodec::CodecError>> {
             (move || -> Result<(), At<JxlError>> {
@@ -1311,7 +1321,7 @@ mod encoding {
                 let width = rows.width();
                 let num_rows = rows.height();
 
-                self.check_row_control()?;
+                self.encoder.check_row_control()?;
                 let previous = match &self.stream {
                     StreamState::Empty => 0,
                     StreamState::Accumulating {
@@ -1331,15 +1341,14 @@ mod encoding {
                 let total = previous.checked_add(num_rows).ok_or_else(|| {
                     whereat::at!(JxlError::InvalidInput("row count overflow".into()))
                 })?;
-                if let Some((declared_width, height, descriptor)) = &self.declaration
-                    && (width != *declared_width || total > *height || descriptor != desc)
-                {
+                let (declared_width, height, descriptor) = &self.declaration;
+                if width != *declared_width || total > *height || descriptor != desc {
                     return Err(whereat::at!(JxlError::InvalidInput(
                         "rows differ from declared canvas".into()
                     )));
                 }
-                self.check_limits(width, total)?;
-                if let Some(limits) = &self.limits {
+                self.encoder.check_limits(width, total)?;
+                if let Some(limits) = &self.encoder.limits {
                     let bytes = u64::from(width)
                         .checked_mul(u64::from(total))
                         .and_then(|n| n.checked_mul(desc.layout().bytes_per_pixel() as u64))
@@ -1376,7 +1385,7 @@ mod encoding {
                         (PixelLayout::Rgb8, alloc::borrow::Cow::Owned(rgb))
                     } else {
                         (
-                            Self::descriptor_to_layout(desc)?,
+                            JxlEncoder::descriptor_to_layout(desc)?,
                             rows.to_contiguous_bytes().map_err(|error| {
                                 whereat::at!(JxlError::OutOfMemory(error.to_string()))
                             })?,
@@ -1409,15 +1418,18 @@ mod encoding {
                         *rows_pushed = total;
                     }
                 }
-                self.pixels_color = Some(desc.color().clone());
+                self.encoder.pixels_color = Some(desc.color().clone());
                 Ok(())
             })()
             .map_err(zencodec::CodecError::of)
         }
 
-        fn finish(self) -> Result<EncodeOutput, At<zencodec::CodecError>> {
-            (move || -> Result<EncodeOutput, At<JxlError>> {
-                self.check_row_control()?;
+        fn finish_output(
+            self,
+        ) -> Result<zencodec::output_patch::OutputFinish<EncodeOutput>, At<zencodec::CodecError>>
+        {
+            (move || -> Result<zencodec::output_patch::OutputFinish<EncodeOutput>, At<JxlError>> {
+                self.encoder.check_row_control()?;
                 let StreamState::Accumulating {
                     width,
                     layout,
@@ -1433,22 +1445,25 @@ mod encoding {
                     )));
                 };
 
-                if let Some((_, height, _)) = &self.declaration
-                    && rows_pushed != *height
-                {
+                let (_, height, _) = &self.declaration;
+                if rows_pushed != *height {
                     return Err(whereat::at!(JxlError::InvalidInput(
                         "incomplete declared canvas".into()
                     )));
                 }
-                self.check_limits(width, rows_pushed)?;
+                self.encoder.check_limits(width, rows_pushed)?;
 
-                let encoded = self.encode_with_metadata(data, width, rows_pushed, layout)?;
-                let encoded = self.maybe_attach_gain_map(encoded)?;
-                self.check_encoded_output_size(&encoded)?;
+                let encoded =
+                    self.encoder
+                        .encode_with_metadata(data, width, rows_pushed, layout)?;
+                let encoded = self.encoder.maybe_attach_gain_map(encoded)?;
+                self.encoder.check_encoded_output_size(&encoded)?;
 
-                Ok(EncodeOutput::new(encoded, ImageFormat::Jxl)
-                    .with_mime_type("image/jxl")
-                    .with_extension("jxl"))
+                Ok(zencodec::output_patch::OutputFinish::forward(
+                    EncodeOutput::new(encoded, ImageFormat::Jxl)
+                        .with_mime_type("image/jxl")
+                        .with_extension("jxl"),
+                ))
             })()
             .map_err(zencodec::CodecError::of)
         }
@@ -1601,7 +1616,6 @@ mod encoding {
         fn from_job(
             mode: JxlEncMode,
             metadata: Option<&Metadata>,
-            policy: &EncodePolicy,
             limits: Option<ResourceLimits>,
             loop_count: Option<u32>,
             gain_map: Option<Arc<GainMapData>>,
@@ -1609,18 +1623,11 @@ mod encoding {
             // For animation, ICC is handled in the codestream by jxl-encoder.
             // EXIF/XMP go in the container — copy them out now so we're 'static.
             let anim_meta = metadata.and_then(|meta| {
-                let exif = if policy.resolve_exif(true) {
-                    meta.exif
-                        .as_deref()
-                        .map(|b| b.strip_prefix(b"Exif\0\0").unwrap_or(b).to_vec())
-                } else {
-                    None
-                };
-                let xmp = if policy.resolve_xmp(true) {
-                    meta.xmp.as_deref().map(|b| b.to_vec())
-                } else {
-                    None
-                };
+                let exif = meta
+                    .exif
+                    .as_deref()
+                    .map(|b| b.strip_prefix(b"Exif\0\0").unwrap_or(b).to_vec());
+                let xmp = meta.xmp.as_deref().map(|b| b.to_vec());
                 if exif.is_some() || xmp.is_some() {
                     Some(OwnedAnimMeta { exif, xmp })
                 } else {
@@ -1690,7 +1697,7 @@ mod encoding {
             JxlError::from(op).into()
         }
 
-        fn push_frame_timed(
+        fn push_frame(
             &mut self,
             pixels: PixelView<'_>,
             duration: zencodec::animation::FrameDuration,
@@ -1735,19 +1742,6 @@ mod encoding {
             }
             self.clock = clock;
             Ok(())
-        }
-
-        fn push_frame(
-            &mut self,
-            pixels: PixelView<'_>,
-            duration_ms: u32,
-            pulse: Option<&dyn zencodec::Pulse>,
-        ) -> Result<(), Self::Error> {
-            self.push_frame_exact(
-                pixels,
-                zencodec::animation::FrameDuration::from_millis(duration_ms),
-                pulse,
-            )
         }
 
         fn finish(
@@ -1857,9 +1851,10 @@ mod decoding {
         ExtraChannel, JxlDecoder as JxlRsDecoder, JxlDecoderOptions, JxlOutputBuffer,
         ProcessingResult,
     };
-    use zencodec::Unsupported;
-    use zencodec::decode::{DecodeCapabilities, DecodeOutput, DecodePolicy, OutputInfo, SinkError};
-    use zencodec::{AnimationFrame, OwnedAnimationFrame};
+    use zencodec::decode::{
+        AnimationFrame, DecodeCapabilities, DecodeOutput, DecodePolicy, OutputInfo,
+        OwnedAnimationFrame, SinkError, Unsupported,
+    };
     use zencodec::{ImageInfo, Orientation, OrientationHint, ResourceLimits, UnsupportedOperation};
     use zenpixels::{ByteStorageMut, Cicp, PixelBuf};
 
@@ -1892,11 +1887,14 @@ mod decoding {
         // The version byte is part of the AVIF ToneMapImage envelope, not the
         // metadata itself. `JxlJhgm` is the canonical name for these bytes
         // (same payload as the deprecated `JpegApp2` variant).
-        let params = zencodec::gainmap::parse_iso21496_fmt(
+        let params = zenmeta::gainmap::parse_iso21496_metadata(
             &bundle.metadata,
-            zencodec::gainmap::Iso21496Format::JxlJhgm,
+            zenmeta::gainmap::Iso21496Format::JxlJhgm,
         )
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            zencodec::gainmap::GainMapMetadata::sdr_to_hdr_stops(1.0)
+                .expect("1-stop SDR-to-HDR fallback is valid")
+        });
 
         // Probe the bare JXL codestream to get gain map image dimensions.
         let (width, height, channels) = if let Ok(gm_info) = probe(&bundle.gain_map_codestream) {
@@ -1934,7 +1932,7 @@ mod decoding {
         native_limits: Option<&JxlLimits>,
         parallel: Option<bool>,
         stop: &dyn Stop,
-        alloc_pref: zencodec::AllocPreference,
+        alloc_pref: zencodec::resources::AllocPreference,
     ) -> Result<(zenpixels::PixelBuf, ImageInfo), At<JxlError>> {
         use ultrahdr_core::gainmap::{HdrOutputFormat, apply_gainmap_slice};
 
@@ -1944,9 +1942,9 @@ mod decoding {
         // from the JXL container, not a caller-supplied parameter — a parse
         // failure here is image-bytes-origin (malformed embedded metadata),
         // not a caller-request fault.
-        let params = zencodec::gainmap::parse_iso21496_fmt(
+        let params = zenmeta::gainmap::parse_iso21496_metadata(
             &bundle.metadata,
-            zencodec::gainmap::Iso21496Format::JxlJhgm,
+            zenmeta::gainmap::Iso21496Format::JxlJhgm,
         )
         .map_err(|_| {
             whereat::at!(JxlError::MalformedImage(
@@ -1959,10 +1957,17 @@ mod decoding {
                 "ReconstructHdr: target headroom must be positive and finite".into()
             )));
         }
-        if params.backward_direction
-            || params.direction() == zencodec::gainmap::GainMapDirection::BaseIsHdr
+        if params.backward_direction() == Some(true)
+            || params.direction() == Some(zencodec::gainmap::GainMapDirection::Reverse)
         {
-            if target_headroom.is_some_and(|target| target < params.linear_base_headroom() as f32) {
+            let base_linear = zencodec::gainmap::GainMapMetadata::new(
+                params.channels(),
+                zencodec::gainmap::UnsignedFraction::ZERO,
+                params.base_hdr_headroom(),
+                params.application_space(),
+            )
+            .map_or(1.0, |m| ultrahdr_core::full_reconstruction_boost(&m));
+            if target_headroom.is_some_and(|target| target < base_linear) {
                 // The lower-display path needs a verified HDR-base EOTF and
                 // gain-application basis before accepting the request.
                 return Err(whereat::at!(JxlError::UnsupportedOperation(
@@ -1971,7 +1976,7 @@ mod decoding {
             }
             return Ok((base, info));
         }
-        if !params.use_base_color_space {
+        if params.application_space() != zencodec::gainmap::GainMapColorSpace::Base {
             return Err(whereat::at!(JxlError::UnsupportedOperation(
                 UnsupportedOperation::PixelFormat
             )));
@@ -2030,7 +2035,7 @@ mod decoding {
         let view = base.as_view();
         let rgba;
         let view = if view.format().layout() == zenpixels::SampleLayout::RGBF32 {
-            use zenpixels_convert::{ConvertPolicy, convert_to_buf_with_peak};
+            use zenpixels_convert::{ConvertPolicy, PixelConvertExt};
             let spec = PixelFormat::new(
                 zenpixels::SampleLayout::RGBAF32,
                 view.format()
@@ -2039,19 +2044,19 @@ mod decoding {
                     .with_alpha(zenpixels::AlphaMode::Straight),
             )
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
-            rgba = convert_to_buf_with_peak(
-                &view,
-                &spec,
-                &ConvertPolicy::default(),
-                zenpixels::PeakSource::Measured,
-            )
-            .map_err(|e| {
-                if matches!(e.error(), zenpixels_convert::ConvertError::AllocationFailed) {
-                    whereat::at!(JxlError::OutOfMemory(e.to_string()))
-                } else {
-                    whereat::at!(JxlError::InvalidInput(e.to_string()))
-                }
-            })?;
+            rgba = view
+                .convert_to_with_peak(
+                    &spec,
+                    &ConvertPolicy::default(),
+                    zenpixels::PeakSource::Measured,
+                )
+                .map_err(|e| {
+                    if matches!(e.error(), zenpixels_convert::ConvertError::AllocationFailed) {
+                        whereat::at!(JxlError::OutOfMemory(e.to_string()))
+                    } else {
+                        whereat::at!(JxlError::InvalidInput(e.to_string()))
+                    }
+                })?;
             rgba.as_view()
         } else {
             view
@@ -2086,7 +2091,7 @@ mod decoding {
         info.source_color.content_light_level = Some(cll);
         info.source_color.mastering_display = Some(mastering);
         info.source_color.diffuse_white = Some(white);
-        let color = hdr.format().color().clone().with_white(white);
+        let color = hdr.format().color().clone().with_diffuse_white(white);
         let hdr = hdr
             .relabel_color(color)
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?
@@ -2239,7 +2244,7 @@ mod decoding {
                 pulse: None,
                 start_frame_index: 0,
                 extract_gain_map: false,
-                gain_map_render: zencodec::GainMapRender::default(),
+                gain_map_render: zencodec::gainmap::GainMapRender::default(),
                 orientation: OrientationHint::Preserve,
             }
         }
@@ -2296,7 +2301,7 @@ mod decoding {
         /// `ReconstructHdr`, downgraded — zenjxl surfaces, it does not apply)
         /// additionally decodes the jhgm gain-map codestream into a
         /// [`zencodec::decode::DecodedGainMap`]. Default `BaseOnly`.
-        gain_map_render: zencodec::GainMapRender,
+        gain_map_render: zencodec::gainmap::GainMapRender,
         /// How to handle the image's stored EXIF/container orientation.
         ///
         /// Default [`OrientationHint::Preserve`] — the zencodec ecosystem
@@ -2340,9 +2345,9 @@ mod decoding {
         /// HDR-base bundle (JXL-typical) returns the base, which already
         /// carries its own HDR signaling. Without the feature,
         /// `ReconstructHdr` downgrades to surfacing
-        /// [`zencodec::GainMapRender::Components`] — the base stays honestly
+        /// [`zencodec::gainmap::GainMapRender::Components`] — the base stays honestly
         /// labeled and the caller applies one layer up.
-        pub fn with_gain_map_render(mut self, render: zencodec::GainMapRender) -> Self {
+        pub fn with_gain_map_render(mut self, render: zencodec::gainmap::GainMapRender) -> Self {
             self.gain_map_render = render;
             self
         }
@@ -2399,7 +2404,7 @@ mod decoding {
             if let Some((cp, tc, mc, fr)) = info.cicp {
                 image_info = image_info
                     .with_cicp(Cicp::new(cp, tc, mc, fr))
-                    .with_color_authority(zencodec::ColorAuthority::Cicp);
+                    .with_color_authority(zencodec::decode::ColorAuthority::Cicp);
             }
 
             if let Some(ref icc) = info.icc_profile {
@@ -2653,7 +2658,7 @@ mod decoding {
             self
         }
 
-        fn with_gain_map_render(self, render: zencodec::GainMapRender) -> Self {
+        fn with_gain_map_render(self, render: zencodec::gainmap::GainMapRender) -> Self {
             // Delegate to the inherent builder (also reachable without the
             // trait import); keeps the dyn `set_gain_map_render` parity path
             // working instead of falling through to the provided no-op.
@@ -2705,12 +2710,14 @@ mod decoding {
                     exif: self.policy.resolve_exif(true),
                     xmp: self.policy.resolve_xmp(true),
                     gain_map: match self.gain_map_render {
-                        zencodec::GainMapRender::BaseOnly if !self.extract_gain_map => {
+                        zencodec::gainmap::GainMapRender::BaseOnly if !self.extract_gain_map => {
                             crate::inventory::GainMapMode::Off
                         }
-                        zencodec::GainMapRender::BaseOnly => crate::inventory::GainMapMode::Surface,
+                        zencodec::gainmap::GainMapRender::BaseOnly => {
+                            crate::inventory::GainMapMode::Surface
+                        }
                         #[cfg(feature = "reconstruct-hdr")]
-                        zencodec::GainMapRender::ReconstructHdr { .. } => {
+                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. } => {
                             crate::inventory::GainMapMode::Reconstruct
                         }
                         _ => crate::inventory::GainMapMode::Components,
@@ -2720,7 +2727,7 @@ mod decoding {
                 let stop = self.pulse.as_ref().map(|p| p as &dyn Stop);
                 crate::inventory::walk(data, cfg, stop).map_err(|e| match e {
                     crate::inventory::WalkError::Parts(e) => {
-                        use zencodec::CategorizedError;
+                        use zencodec::errors::CategorizedError;
                         whereat::at!(zencodec::CodecError::from_parts(
                             Some("zenjxl"),
                             e.category(),
@@ -2730,9 +2737,12 @@ mod decoding {
                     crate::inventory::WalkError::Stopped(r) => {
                         zencodec::CodecError::of(whereat::at!(JxlError::Cancelled(r)))
                     }
-                    crate::inventory::WalkError::Limit(m) => zencodec::CodecError::of(
-                        whereat::at!(JxlError::LimitExceeded(m, zencodec::LimitKind::Memory)),
-                    ),
+                    crate::inventory::WalkError::Limit(m) => {
+                        zencodec::CodecError::of(whereat::at!(JxlError::LimitExceeded(
+                            m,
+                            zencodec::errors::LimitKind::Memory
+                        )))
+                    }
                 })
             })()
         }
@@ -2842,6 +2852,10 @@ mod decoding {
             Err(JxlError::from(UnsupportedOperation::RowLevelDecode).into())
         }
 
+        fn wrap_sink_error(err: SinkError) -> At<zencodec::CodecError> {
+            JxlError::Sink(err).into()
+        }
+
         fn push_decoder(
             self,
             data: Cow<'a, [u8]>,
@@ -2929,7 +2943,7 @@ mod decoding {
         pulse: Option<zencodec::SharedPulse>,
         preferred: Vec<PixelFormat>,
         extract_gain_map: bool,
-        gain_map_render: zencodec::GainMapRender,
+        gain_map_render: zencodec::gainmap::GainMapRender,
         /// Orientation handling inherited from the [`JxlDecodeJob`].
         orientation: OrientationHint,
     }
@@ -2967,7 +2981,7 @@ mod decoding {
                 let reconstruct_in_stored_order = cfg!(feature = "reconstruct-hdr")
                     && matches!(
                         self.gain_map_render,
-                        zencodec::GainMapRender::ReconstructHdr { .. }
+                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. }
                     );
                 let result = decode_with_options_oriented(
                     &self.data,
@@ -2994,14 +3008,14 @@ mod decoding {
                 // are refused, never mis-rendered.
                 let (surface_components, reconstruct_target): (bool, Option<Option<f32>>) =
                     match self.gain_map_render {
-                        zencodec::GainMapRender::BaseOnly => (false, None),
-                        zencodec::GainMapRender::Components => (true, None),
+                        zencodec::gainmap::GainMapRender::BaseOnly => (false, None),
+                        zencodec::gainmap::GainMapRender::Components => (true, None),
                         #[cfg(feature = "reconstruct-hdr")]
-                        zencodec::GainMapRender::ReconstructHdr { target_headroom } => {
+                        zencodec::gainmap::GainMapRender::ReconstructHdr { target_headroom } => {
                             (false, Some(target_headroom))
                         }
                         #[cfg(not(feature = "reconstruct-hdr"))]
-                        zencodec::GainMapRender::ReconstructHdr { .. } => (true, None),
+                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. } => (true, None),
                         _ => {
                             return Err(whereat::at!(JxlError::InvalidInput(
                                 "unrecognized GainMapRender mode".into()
@@ -3069,9 +3083,9 @@ mod decoding {
                             false,
                             alloc_pref,
                         )?;
-                        let params = zencodec::gainmap::parse_iso21496_fmt(
+                        let params = zenmeta::gainmap::parse_iso21496_metadata(
                             &gm.metadata,
-                            zencodec::gainmap::Iso21496Format::JxlJhgm,
+                            zenmeta::gainmap::Iso21496Format::JxlJhgm,
                         )
                         .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
                         let mut source = bundle_to_gain_map_source(gm);
@@ -3514,6 +3528,7 @@ mod decoding {
 #[cfg(feature = "encode")]
 pub use encoding::{
     GainMapData, JxlAnimationFrameEncoder, JxlEncodeJob, JxlEncoder, JxlEncoderConfig,
+    JxlRowEncoder,
 };
 
 #[cfg(all(feature = "encode", feature = "__expert"))]
@@ -3542,28 +3557,31 @@ mod tests {
         let config = JxlEncoderConfig::new();
         assert_eq!(JxlEncoderConfig::format(), ImageFormat::Jxl);
         assert!(!JxlEncoderConfig::supported_pixel_formats().is_empty());
-        assert!(config.generic_quality().is_none());
+        assert!(config.resolved_target_fidelity().is_none());
         assert!(config.generic_effort().is_none());
-        assert_eq!(config.is_lossless(), Some(false));
+        assert!(config.lossy_config().is_some());
     }
 
     #[cfg(feature = "encode")]
     #[test]
     fn encoder_config_quality_effort() {
-        use zencodec::encode::EncoderConfig;
+        use zencodec::encode::{EncoderConfig, Fidelity};
         let config = JxlEncoderConfig::new()
-            .with_generic_quality(85.0)
+            .with_fidelity(Fidelity::codec_quality(85.0))
             .with_generic_effort(7);
-        assert_eq!(config.generic_quality(), Some(85.0));
+        assert_eq!(
+            config.resolved_target_fidelity(),
+            Some(Fidelity::codec_quality(85.0))
+        );
         assert_eq!(config.generic_effort(), Some(7));
     }
 
     #[cfg(feature = "encode")]
     #[test]
     fn encoder_config_lossless() {
-        use zencodec::encode::EncoderConfig;
-        let config = JxlEncoderConfig::new().with_lossless(true);
-        assert_eq!(config.is_lossless(), Some(true));
+        use zencodec::encode::{EncoderConfig, Fidelity};
+        let config = JxlEncoderConfig::new().with_fidelity(Fidelity::Lossless);
+        assert_eq!(config.resolved_target_fidelity(), Some(Fidelity::Lossless));
         assert!(config.lossless_config().is_some());
         assert!(config.lossy_config().is_none());
     }
@@ -3576,7 +3594,7 @@ mod tests {
         // Native modular lossless.
         let ll = JxlEncoderConfig::new().with_fidelity(Fidelity::Lossless);
         assert_eq!(ll.resolved_target_fidelity(), Some(Fidelity::Lossless));
-        assert_eq!(ll.is_lossless(), Some(true));
+        assert!(ll.lossless_config().is_some());
 
         // Native VarDCT butteraugli distance round-trips as itself.
         let bt = JxlEncoderConfig::new().with_fidelity(Fidelity::butteraugli(2.0));
@@ -3584,7 +3602,6 @@ mod tests {
             bt.resolved_target_fidelity(),
             Some(Fidelity::butteraugli(2.0))
         );
-        assert_eq!(bt.is_lossless(), Some(false));
         assert!(bt.lossy_config().is_some());
 
         // Codec quality dial round-trips as itself.
@@ -3606,10 +3623,10 @@ mod tests {
     #[cfg(feature = "encode")]
     #[test]
     fn quality_sets_correct_distance() {
-        use zencodec::encode::EncoderConfig;
+        use zencodec::encode::{EncoderConfig, Fidelity};
         // Generic quality 90 is calibrated to JXL-native ~84.2,
         // which maps to butteraugli distance via quality_to_distance().
-        let config = JxlEncoderConfig::new().with_generic_quality(90.0);
+        let config = JxlEncoderConfig::new().with_fidelity(Fidelity::codec_quality(90.0));
         let calibrated = calibrated_jxl_quality(90.0);
         let expected_distance = quality_to_distance(calibrated);
         let lossy = config.lossy_config().unwrap();
@@ -3642,7 +3659,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -3688,7 +3705,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -3742,7 +3759,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(slice).unwrap();
         assert!(!output.data().is_empty());
@@ -3782,7 +3799,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(slice).unwrap();
         assert!(!output.data().is_empty());
@@ -3831,14 +3848,14 @@ mod tests {
             PixelView::new(&rgb, w, h, (w * 3) as usize, &zenpixels::formats::RGB8_SRGB).unwrap();
 
         let rgbx_out = JxlEncoderConfig::new()
-            .with_lossless(true)
+            .with_fidelity(zencodec::encode::Fidelity::Lossless)
             .job()
             .encoder()
             .unwrap()
             .encode(rgbx_slice)
             .unwrap();
         let rgb_out = JxlEncoderConfig::new()
-            .with_lossless(true)
+            .with_fidelity(zencodec::encode::Fidelity::Lossless)
             .job()
             .encoder()
             .unwrap()
@@ -3870,7 +3887,8 @@ mod tests {
             )
             .unwrap();
 
-            let config = JxlEncoderConfig::new().with_lossless(true);
+            let config =
+                JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
             let encoder = config.job().encoder().unwrap();
             let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -3913,10 +3931,13 @@ mod tests {
         // Encode with a Display-P3 CICP in the metadata (no ICC). It must drive
         // the codestream enum color encoding (the JXL CICP fix).
         let meta = Metadata::none().with_cicp(Cicp::DISPLAY_P3);
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(zenmeta::metadata::filter(
+                &meta,
+                &zencodec::MetadataPolicy::PreserveExact,
+            ))
             .encoder()
             .unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
@@ -3948,13 +3969,12 @@ mod tests {
             )
             .unwrap();
             let encoder = JxlEncoderConfig::new()
-                .with_lossless(true)
+                .with_fidelity(zencodec::encode::Fidelity::Lossless)
                 .job()
-                .with_unfiltered_metadata(
-                    Metadata::none()
-                        .with_cicp(cicp)
-                        .filtered(&zencodec::MetadataPolicy::PreserveExact),
-                )
+                .with_unfiltered_metadata(zenmeta::metadata::filter(
+                    &Metadata::none().with_cicp(cicp),
+                    &zencodec::MetadataPolicy::PreserveExact,
+                ))
                 .encoder()
                 .unwrap();
             let output = encoder.encode(buf.as_view()).unwrap();
@@ -4013,10 +4033,13 @@ mod tests {
         .unwrap();
 
         let meta = Metadata::none().with_cicp(Cicp::BT2100_PQ_RGB);
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(zenmeta::metadata::filter(
+                &meta,
+                &zencodec::MetadataPolicy::PreserveExact,
+            ))
             .encoder()
             .unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
@@ -4027,7 +4050,7 @@ mod tests {
             .output_info(output.data())
             .unwrap();
         assert!(matches!(
-            oi.native_format.color,
+            oi.native_format.color(),
             zenpixels::ColorSpace::Rgb {
                 transfer: Transfer::Pq,
                 primaries: Primaries::Bt2020,
@@ -4045,7 +4068,7 @@ mod tests {
             .unwrap();
         let buf = decoded.into_buffer();
         assert!(matches!(
-            buf.format().color,
+            buf.format().color(),
             zenpixels::ColorSpace::Rgb {
                 transfer: Transfer::Pq,
                 primaries: Primaries::Bt2020,
@@ -4086,7 +4109,7 @@ mod tests {
     #[test]
     fn dyn_dispatch_preserves_category_and_codec_through_erasure() {
         use zencodec::decode::DynDecoderConfig;
-        use zencodec::{CodecError, CodecErrorExt, ErrorCategory, ImageError};
+        use zencodec::errors::{CodecError, CodecErrorExt, ErrorCategory, ImageError};
 
         // Bad JXL magic, long enough to clear any "insufficient data for header"
         // guard: the decoder reads the (invalid) signature and rejects the
@@ -4209,7 +4232,7 @@ mod tests {
         .unwrap();
 
         let limits = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().with_limits(limits).encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -4244,7 +4267,7 @@ mod tests {
         let limits = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
 
         // Encode with single thread
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().with_limits(limits).encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
         assert!(!output.data().is_empty());
@@ -4261,17 +4284,17 @@ mod tests {
         assert_eq!(decoded.height(), height);
     }
 
-    /// Verify generic_quality() returns the original value, not the calibrated one.
+    /// Verify codec quality round-trips as the original value, not the calibrated one.
     #[cfg(feature = "encode")]
     #[test]
     fn generic_quality_roundtrips() {
-        use zencodec::encode::EncoderConfig;
+        use zencodec::encode::{EncoderConfig, Fidelity};
         for q in [0.0, 10.0, 25.0, 50.0, 75.0, 85.0, 90.0, 95.0, 100.0] {
-            let config = JxlEncoderConfig::new().with_generic_quality(q);
+            let config = JxlEncoderConfig::new().with_fidelity(Fidelity::codec_quality(q));
             assert_eq!(
-                config.generic_quality(),
-                Some(q),
-                "generic_quality() should return original value {q}, not calibrated"
+                config.resolved_target_fidelity(),
+                Some(Fidelity::codec_quality(q)),
+                "resolved_target_fidelity() should return original value {q}, not calibrated"
             );
         }
     }
@@ -4280,9 +4303,9 @@ mod tests {
     #[cfg(feature = "encode")]
     #[test]
     fn calibrated_quality_used_for_distance() {
-        use zencodec::encode::EncoderConfig;
+        use zencodec::encode::{EncoderConfig, Fidelity};
         // Generic quality 50 calibrates to ~48.5, which gives distance ~4.15
-        let config = JxlEncoderConfig::new().with_generic_quality(50.0);
+        let config = JxlEncoderConfig::new().with_fidelity(Fidelity::codec_quality(50.0));
         let calibrated = calibrated_jxl_quality(50.0);
         let expected_distance = quality_to_distance(calibrated);
         let lossy = config.lossy_config().unwrap();
@@ -4323,7 +4346,7 @@ mod tests {
             zenpixels::PixelFormat::RGB8_SRGB,
         )
         .unwrap();
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -4366,7 +4389,7 @@ mod tests {
                 .collect()
         };
         let limits_for_encode = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let mut enc = config
             .job()
             .with_limits(limits_for_encode)
@@ -4382,7 +4405,12 @@ mod tests {
                 &zenpixels::formats::RGB8_SRGB,
             )
             .unwrap();
-            enc.push_frame(slice, 100, None).unwrap();
+            enc.push_frame(
+                slice,
+                zencodec::animation::FrameDuration::from_millis(100),
+                None,
+            )
+            .unwrap();
         }
         let encoded = AnimationFrameEncoder::finish(enc, None).unwrap();
 
@@ -4427,7 +4455,7 @@ mod tests {
                 .collect()
         };
         let enc_limits = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let mut enc = config
             .job()
             .with_limits(enc_limits)
@@ -4443,7 +4471,12 @@ mod tests {
                 &zenpixels::formats::RGB8_SRGB,
             )
             .unwrap();
-            enc.push_frame(slice, 50, None).unwrap();
+            enc.push_frame(
+                slice,
+                zencodec::animation::FrameDuration::from_millis(50),
+                None,
+            )
+            .unwrap();
         }
         let encoded = AnimationFrameEncoder::finish(enc, None).unwrap();
 
@@ -4515,17 +4548,26 @@ mod tests {
                 .with_xmp(xmp_data);
 
             let enc_limits = ResourceLimits::none().with_threading(ThreadingPolicy::Sequential);
-            let config = JxlEncoderConfig::new().with_lossless(true);
+            let config =
+                JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
             let mut enc = config
                 .job()
                 .with_limits(enc_limits)
-                .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+                .with_unfiltered_metadata(zenmeta::metadata::filter(
+                    &meta,
+                    &zencodec::MetadataPolicy::PreserveExact,
+                ))
                 .animation_frame_encoder()
                 .unwrap();
             for seed in 0u8..2 {
                 let frame = make_frame(seed.wrapping_mul(41));
                 let slice = PixelView::new(&frame, width, height, stride, &descriptor).unwrap();
-                enc.push_frame(slice, 50, None).unwrap();
+                enc.push_frame(
+                    slice,
+                    zencodec::animation::FrameDuration::from_millis(50),
+                    None,
+                )
+                .unwrap();
             }
             let encoded = AnimationFrameEncoder::finish(enc, None).unwrap();
 
@@ -4573,8 +4615,9 @@ mod tests {
     #[cfg(feature = "encode")]
     #[test]
     fn encode_memory_cap_delegates_to_core_estimate() {
+        use zencodec::ResourceLimits;
         use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
-        use zencodec::{CategorizedError, ErrorCategory, LimitKind, ResourceError, ResourceLimits};
+        use zencodec::errors::{CategorizedError, ErrorCategory, LimitKind, ResourceError};
 
         let width = 256u32;
         let height = 256u32;
@@ -4596,7 +4639,7 @@ mod tests {
         // 300 KB: above the input-buffer bytes (the old check's whole model),
         // far below the honest peak working-set estimate.
         let limits = ResourceLimits::none().with_max_memory(300_000);
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().with_limits(limits).encoder().unwrap();
         let err = encoder
             .encode(buf.as_view())
@@ -4624,7 +4667,7 @@ mod tests {
     #[test]
     fn encode_limits_mapping_forwards_budget_and_alloc_preference() {
         use super::encoding::to_jxl_encode_limits;
-        use zencodec::{AllocPreference, ResourceLimits};
+        use zencodec::resources::{AllocPreference, ResourceLimits};
 
         assert!(to_jxl_encode_limits(&None).is_none());
         assert!(
@@ -4695,7 +4738,7 @@ mod tests {
         // 1 GiB comfortably covers the honest 128×128 estimate.
         let limits = ResourceLimits::none().with_max_memory(1024 * 1024 * 1024);
         let config = JxlEncoderConfig::new()
-            .with_lossless(true)
+            .with_fidelity(zencodec::encode::Fidelity::Lossless)
             .with_generic_effort(1);
         let encoder = config.job().with_limits(limits).encoder().unwrap();
         let output = encoder
@@ -4714,8 +4757,9 @@ mod tests {
     #[cfg(feature = "encode")]
     #[test]
     fn animation_encode_memory_cap_delegates_to_core() {
+        use zencodec::ResourceLimits;
         use zencodec::encode::{AnimationFrameEncoder, EncodeJob, EncoderConfig};
-        use zencodec::{CategorizedError, ErrorCategory, LimitKind, ResourceError, ResourceLimits};
+        use zencodec::errors::{CategorizedError, ErrorCategory, LimitKind, ResourceError};
         use zenpixels::PixelView;
 
         let width = 256u32;
@@ -4729,7 +4773,7 @@ mod tests {
         };
 
         let limits = ResourceLimits::none().with_max_memory(500_000);
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let mut enc = config
             .job()
             .with_limits(limits)
@@ -4745,8 +4789,12 @@ mod tests {
                 &zenpixels::formats::RGB8_SRGB,
             )
             .unwrap();
-            enc.push_frame(slice, 100, None)
-                .expect("accumulated input bytes are under the cap — push_frame must admit");
+            enc.push_frame(
+                slice,
+                zencodec::animation::FrameDuration::from_millis(100),
+                None,
+            )
+            .expect("accumulated input bytes are under the cap — push_frame must admit");
         }
         let err = AnimationFrameEncoder::finish(enc, None)
             .expect_err("animation finish under a tight cap must reject via the core pre-flight");
@@ -4802,7 +4850,7 @@ mod tests {
 
         // Encode with gain map attached.
         let config = JxlEncoderConfig::new()
-            .with_lossless(true)
+            .with_fidelity(zencodec::encode::Fidelity::Lossless)
             .with_gain_map(jhgm_payload);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
@@ -4900,7 +4948,7 @@ mod tests {
         .unwrap();
 
         // No gain map, no metadata → bare codestream.
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -4951,10 +4999,13 @@ mod tests {
         let exif_data: &[u8] = b"MM\x00\x2a\x00\x00\x00\x08\x00\x00";
         let meta = zencodec::Metadata::none().with_exif(exif_data);
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(zenmeta::metadata::filter(
+                &meta,
+                &zencodec::MetadataPolicy::PreserveExact,
+            ))
             .encoder()
             .unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
@@ -4997,10 +5048,13 @@ mod tests {
         let xmp_data: &[u8] = b"<?xml version=\"1.0\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>";
         let meta = zencodec::Metadata::none().with_xmp(xmp_data);
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(zenmeta::metadata::filter(
+                &meta,
+                &zencodec::MetadataPolicy::PreserveExact,
+            ))
             .encoder()
             .unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
@@ -5042,10 +5096,13 @@ mod tests {
             .with_exif(exif_data)
             .with_xmp(xmp_data);
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(zenmeta::metadata::filter(
+                &meta,
+                &zencodec::MetadataPolicy::PreserveExact,
+            ))
             .encoder()
             .unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
@@ -5081,7 +5138,7 @@ mod tests {
         .unwrap();
 
         // No metadata → bare codestream.
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -5116,7 +5173,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
 
@@ -5152,10 +5209,13 @@ mod tests {
             .with_exif(exif_data)
             .with_xmp(xmp_data);
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(zenmeta::metadata::filter(
+                &meta,
+                &zencodec::MetadataPolicy::PreserveExact,
+            ))
             .encoder()
             .unwrap();
         let output = encoder.encode(buf.as_view()).unwrap();
@@ -5188,7 +5248,7 @@ mod tests {
     fn fallible_alloc_decode_matches_default() {
         use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
         use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
-        use zencodec::{AllocPreference, ResourceLimits};
+        use zencodec::resources::{AllocPreference, ResourceLimits};
 
         // Lossless RGBA8 so the decoded bytes are deterministic.
         let width = 48u32;
@@ -5209,7 +5269,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = JxlEncoderConfig::new().with_lossless(true);
+        let config = JxlEncoderConfig::new().with_fidelity(zencodec::encode::Fidelity::Lossless);
         let encoder = config.job().encoder().unwrap();
         let encoded = encoder.encode(buf.as_view()).unwrap();
 

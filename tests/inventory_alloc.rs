@@ -78,7 +78,7 @@ fn container(boxes: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
 /// A two-frame flat-colour animation: tiny file, large frames.
 fn animation(size: u32) -> Vec<u8> {
     let mut enc = JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(zencodec::encode::Fidelity::Lossless)
         .job()
         .animation_frame_encoder()
         .expect("animation encoder");
@@ -91,7 +91,12 @@ fn animation(size: u32) -> Vec<u8> {
             zenpixels::PixelFormat::RGB8_SRGB,
         )
         .expect("buffer");
-        enc.push_frame(buf.as_view(), 100, None).expect("push");
+        enc.push_frame(
+            buf.as_view(),
+            zencodec::animation::FrameDuration::from_millis(100),
+            None,
+        )
+        .expect("push");
     }
     enc.finish(None).expect("finish").into_vec()
 }

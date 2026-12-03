@@ -6,10 +6,11 @@ use jxl::api::{
     ExtraChannel, JxlBasicInfo, JxlBitDepth, JxlColorProfile, JxlColorType, JxlExtraChannelDetails,
     JxlPixelFormat,
 };
+use zencodec::PixelRect as Rect;
 use zencodec::collection::ImageId;
 use zencodec::image::{
     Auxiliary, AuxiliaryGrid, AuxiliaryImageOwner, AuxiliaryKind, ColorContribution, ImageGeometry,
-    ImageInterpretation, ImageOutput, OutputError, PackedImageOwner, Rect, SourceSampleFormat,
+    ImageInterpretation, ImageOutput, OutputError, PackedImageOwner, SourceSampleFormat,
     ValueSlice,
 };
 use zenpixels::{

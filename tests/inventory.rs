@@ -42,7 +42,7 @@ fn lossless(w: u32, h: u32, noisy: bool) -> Vec<u8> {
     )
     .expect("buffer");
     JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(zencodec::encode::Fidelity::Lossless)
         .job()
         .encoder()
         .expect("encoder")
@@ -70,7 +70,7 @@ fn lossy(w: u32, h: u32) -> Vec<u8> {
     )
     .expect("buffer");
     JxlEncoderConfig::new()
-        .with_generic_quality(60.0)
+        .with_fidelity(zencodec::encode::Fidelity::codec_quality(60.0))
         .job()
         .encoder()
         .expect("encoder")
@@ -1232,9 +1232,10 @@ fn decoder_reads_brob() -> bool {
 // ── review round 2 ──────────────────────────────────────────────────────────
 
 fn animation(w: u32, h: u32, frames: u32) -> Vec<u8> {
+    use zencodec::animation::FrameDuration;
     use zencodec::encode::AnimationFrameEncoder as _;
     let mut enc = JxlEncoderConfig::new()
-        .with_generic_quality(40.0)
+        .with_fidelity(zencodec::encode::Fidelity::codec_quality(40.0))
         .job()
         .animation_frame_encoder()
         .expect("animation encoder");
@@ -1257,7 +1258,8 @@ fn animation(w: u32, h: u32, frames: u32) -> Vec<u8> {
             zenpixels::PixelFormat::RGB8_SRGB,
         )
         .expect("buffer");
-        enc.push_frame(buf.as_view(), 100, None).expect("push");
+        enc.push_frame(buf.as_view(), FrameDuration::from_millis(100), None)
+            .expect("push");
     }
     enc.finish(None).expect("finish").into_vec()
 }
@@ -1312,12 +1314,12 @@ fn trailing_boxes_of_an_animation_are_not_claimed() {
 /// the inventory says so.
 #[test]
 fn broken_gain_map_in_components_mode_fails_the_decode() {
-    use zencodec::GainMapRender;
+    use zencodec::gainmap::GainMapRender;
     let cs = lossless(16, 16, false);
     let mut bad_cs = vec![0xFF, 0x0A];
     bad_cs.extend([0xAB; 40]);
-    use zencodec::gainmap::{GainMapParams, Iso21496Format, serialize_iso21496_fmt};
-    let mut params = GainMapParams::default();
+    use zenmeta::gainmap::{Iso21496Format, IsoGainMapRecord, serialize_iso21496_fmt};
+    let mut params = IsoGainMapRecord::default();
     params.alternate_hdr_headroom = 1.0;
     let valid_iso = serialize_iso21496_fmt(&params, Iso21496Format::JxlJhgm).unwrap();
     let bundle = |gm: Vec<u8>, metadata: Vec<u8>| {

@@ -9,10 +9,8 @@ use std::{
     },
 };
 use zencodec::{
-    At, CodecSet, ImageFormat, ResourceLimits, SharedPulse,
-    collection::{
-        CollectionOpenError, Composition, ImageRequest, OpenRequest, Rect, SelectionError,
-    },
+    At, CodecSet, ImageFormat, PixelRect as Rect, ResourceLimits, SharedPulse,
+    collection::{CollectionOpenError, Composition, ImageRequest, OpenRequest, SelectionError},
     decode::DecodePolicy,
     enough::{Stop, StopReason},
     how_far::StopOnly,
@@ -292,7 +290,7 @@ fn public_collection_retains_views_interpretation_and_owned_samples() {
                     image
                         .with_pixels(|p| {
                             assert_eq!(
-                                p.format().layout,
+                                p.format().layout(),
                                 zenpixels::SampleLayout::new(
                                     zenpixels::SampleType::F32,
                                     zenpixels::ChannelOrder::CmykInverted
@@ -825,7 +823,7 @@ fn ordinary_first(bytes: &[u8], view: Composition) -> ImageOutput {
 
 #[test]
 fn output_storage_follows_last_clone_across_registry_drop_and_new_operations() {
-    use zencodec::storage::{StorageBudget, StorageError};
+    use zencodec::storage::{BudgetError as StorageError, StorageBudget};
     for name in [
         "named_frame_test.jxl",
         "conformance_test_images/cmyk_layers.jxl",
@@ -924,7 +922,7 @@ fn output_storage_follows_last_clone_across_registry_drop_and_new_operations() {
 
 #[test]
 fn output_storage_partial_admission_refuses_without_unaccounted_fallback() {
-    use zencodec::storage::{StorageBudget, StorageError};
+    use zencodec::storage::{BudgetError as StorageError, StorageBudget};
     let bytes = fixture("conformance_test_images/cmyk_layers.jxl");
     for view in [Composition::Composited, Composition::Uncomposited] {
         let expected = ordinary_first(&bytes, view);
@@ -1067,7 +1065,7 @@ fn output_storage_releases_unpublished_samples_on_stop_decline_error_and_unwind(
 
 #[test]
 fn operation_output_pools_are_independent_through_one_registry() {
-    use zencodec::storage::{StorageBudget, StorageError};
+    use zencodec::storage::{BudgetError as StorageError, StorageBudget};
     let bytes = fixture("conformance_test_images/cmyk_layers.jxl");
     for view in [Composition::Composited, Composition::Uncomposited] {
         let registry = codecs();
