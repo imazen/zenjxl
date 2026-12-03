@@ -888,10 +888,10 @@ impl Walker<'_> {
                 _ => {}
             }
         }
-        if mode == GainMapMode::Reconstruct
-            && zencodec::gainmap::parse_iso21496_fmt(
+        if matches!(mode, GainMapMode::Components | GainMapMode::Reconstruct)
+            && zenmeta::gainmap::parse_iso21496_metadata(
                 &bundle.metadata,
-                zencodec::gainmap::Iso21496Format::JxlJhgm,
+                zenmeta::gainmap::Iso21496Format::JxlJhgm,
             )
             .is_err()
         {

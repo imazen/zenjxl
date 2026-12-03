@@ -44,6 +44,8 @@
 //! conversion of `count_zero_coefficients`, so an allocation failure now
 //! returns `Result::Err` instead of aborting the process).
 
+mod common;
+
 use std::path::PathBuf;
 
 use rgb::ComponentBytes;
@@ -67,8 +69,7 @@ fn print_rss(tag: &str) {
 
 fn run_one(path: &PathBuf, cell_id: &str, idx: usize) {
     eprintln!("--- cell {idx}: {path:?} {cell_id:?} ---");
-    let img =
-        zenjpeg_bench_utils::load_png(path).unwrap_or_else(|e| panic!("failed to load png: {e}"));
+    let img = common::load_png(path).unwrap_or_else(|e| panic!("failed to load png: {e}"));
     let width = img.width() as u32;
     let height = img.height() as u32;
     assert_eq!(img.stride(), img.width(), "harness expects tight buffers");

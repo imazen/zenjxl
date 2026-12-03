@@ -19,7 +19,7 @@ include = [
 ]
 
 [dependencies]
-zenmeta = { version = "0.1.0", default-features = false, features = ["rewrite"], optional = true }
+zenmeta = { version = "0.1.0", default-features = false, optional = true }
 thiserror = { version = "2.0.21", default-features = false }
 whereat = { version = "0.1.5"}
 rgb = { version = "0.8.53", default-features = false, features = ["as-bytes"] }
@@ -29,52 +29,37 @@ enough = "0.4.5"
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"], optional = true }
 # Shared optional-Pulse contract; paired releases resolve through the root patches.
 zencodec = { version = ">=0.2.0, <0.4.0" }
-zenpixels = { version = ">=0.2.17, <0.4.0", default-features = false, features = ["rgb"] }
-# Pixel-exact orientation baking (`orient::apply_orientation`) for the zencodec
-# decode adapter's OrientationHint handling. Only the `orient` module is used
-# (no CMS / ICC db); `rgb` matches the zenpixels feature already enabled above.
-# Pulled in by the `zencodec` feature (the adapter is gated there), like zenwebp.
-zenpixels-convert = { version = ">=0.2.13, <0.4.0", default-features = false, features = ["rgb"], optional = true }
-linear-srgb = { version = "0.6.12"}
+zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["icc", "rgb"] }
+# Pixel orientation, HDR measurements, and export ICC profiles for the adapter.
+zenpixels-convert = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
+linear-srgb = { version = "0.6.13"}
 jxl = { version = "0.4.0", package = "zenjxl-decoder", optional = true }
 jxl-encoder = { version = "0.4.0", optional = true, default-features = false, features = ["std", "convenience"] }
 # Source-quality detection (header-only) for the inferred-target floor predictor
 # (jpeg-lossy feature). That feature explicitly enables zenjpeg metadata
-# for its quality probe; default features remain disabled. 0.9.0 tracks the sibling's defensive
-# Pattern-B pre-bump (zenjpeg b03e7253) — the [patch.crates-io] path entry
-# below stopped matching the old ^0.8.7 req the moment the sibling bumped,
-# breaking every zenjxl dev build that resolves dev-deps (examples/tests).
+# for its quality probe; default features remain disabled.
 zenjpeg = { version = "0.9.0", optional = true, default-features = false }
-# Gain-map application for GainMapRender::ReconstructHdr (reconstruct-hdr
-# feature). Pure gain-map math; jhgm ISO 21496-1 parameter parsing comes
-# from zencodec. f16 output is an explicit opt-in on the strided 0.6 API.
-ultrahdr-core = { version = "0.6.0", optional = true, default-features = false, features = ["std", "f16"] }
+# Gain-map reconstruction (`reconstruct-hdr`) uses `zenpixels-convert/gainmap`
+# with ISO 21496-1 parameter parsing from `zenmeta`.
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
 
 # Unpublished paired contract and native backends, pinned for reproducible CI.
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
-zenpng = { git = "https://github.com/imazen/zenpng", rev = "8605d8c4443e3bff6273cde438d3adfa0cbdb2b8" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "18afc75f1fd40c7feafeef6deae4df8e97e5e1b9" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "18afc75f1fd40c7feafeef6deae4df8e97e5e1b9" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "c67bee41f54427ef8015a815b11c6167d6d480af" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "c087fbd66d2db60de1c39bb401444f41b7435a54" }
-zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9274e38073684876c4283918251f5ccdb4a0b02f" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
+# Transitive patch for jxl-encoder/jpeg-reencoding -> hdr-gainmap; zenjxl itself
+# no longer depends on ultrahdr-core (reconstruct-hdr uses zenpixels-convert/gainmap).
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "77b3532d76e7486e32e5f1bfbfa27b0531e5d064" }
+zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "0a2d8858a4aa4e13e06b9e9e4f512bf86df44388" }
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e1c366b089b29511ef66f1b5af5d9e208dbff5d1" }
-zenflate = { git = "https://github.com/imazen/zenflate", rev = "7270e38faca9cdbae793938fa229d40ac4fe4c39" }
-butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "48387382c3b3086f8c23548598afcd4066ea9f5f" }
-zencodec = { path = ".zencodec" }
-zenmeta = { path = ".zencodec/zenmeta" }
-zencodec-testkit = { path = ".zencodec/zencodec-testkit" }
-
-# Root integration build: unify registry edges and older direct git edges from
-# HDR/JPEG dependencies. CI checks out 3f4fd14f at .zencodec. A registry-only
-# patch cannot replace those git edges; do not copy shared metadata types.
-# Downstream consumers supply their own root patches until these APIs release.
-[patch."https://github.com/imazen/zencodec"]
-zencodec = { path = ".zencodec" }
-zenmeta = { path = ".zencodec/zenmeta" }
-zencodec-testkit = { path = ".zencodec/zencodec-testkit" }
+butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
+garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
+linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
 
 [dev-dependencies]
 # Raw-frame capture + lazy symbolization for the per-site allocation profiler
@@ -88,13 +73,6 @@ zencodec-testkit = { version = ">=0.2.0, <0.4.0" }
 # (tests/readme_examples.rs compiles the documented snippets).
 almost-enough = "0.4.5"
 archmage = { version = "0.9.33", features = ["std"] }
-# Builds the jhgm gain-map fixture for tests/gain_map_render.rs
-# (GainMapBundle + append_gain_map_bundle).
-jxl-encoder = { version = "0.4.0", default-features = false, features = [
-    "std",
-    "convenience",
-    "hdr-gainmap",
-] }
 # Synthesizes a real Display-P3 ICC for the jpeg-lossy color-preservation test
 # (`tests/jpeg_lossy.rs`). Matches the moxcms the jpeg-lossy feature already
 # pulls via zenjpeg, so no extra version in the graph.
@@ -102,15 +80,15 @@ moxcms = { version = ">=0.8.1, <0.10" }
 # SSIMULACRA2 scoring for the sweep-validation harness
 # (examples/sweep_validate.rs).
 fast-ssim2 = "0.8.2"
-# Corpus loading (CID22-512) + synthetic generators for the same harness.
-# Test data helpers share the exact native JPEG revision above.
-zenjpeg-bench-utils = { git = "https://github.com/imazen/zenjpeg", rev = "9274e38073684876c4283918251f5ccdb4a0b02f", default-features = false }
+# Pure-Rust PNG loading for example harnesses (sweep_validate, proxy_policy_sweep,
+# fleetbench_repro) without pulling legacy zencodec/zenpixels dev edges.
+png = "0.18"
 
 [features]
 # Checked image collections; separate from metadata inventory and legacy decode jobs.
 collections = ["decode", "zencodec", "dep:bytemuck"]
 # Metadata rewriting does not require pixel decoding, encoding, or inventory.
-metadata-rewrite = ["dep:zenmeta"]
+metadata-rewrite = ["dep:zenmeta", "zenmeta/rewrite", "zenmeta/gainmap"]
 default = ["encode", "decode"]
 # Container inventory is optional; ordinary metadata decode stays available.
 inventory = ["zencodec", "decode"]
@@ -142,16 +120,18 @@ jpeg-lossy = ["encode", "decode", "jxl-encoder/jpeg-reencoding", "dep:zenjpeg", 
 # escape hatch may change without semver bumps.
 __expert = ["encode", "jxl-encoder/__expert"]
 # Enable zencodec trait integration. Pulls zenpixels-convert for the decode
-# adapter's OrientationHint baking (`orient::apply_orientation`); zencodec
-# itself is a non-optional dep, so this flag only toggles the trait-impl code.
-zencodec = ["dep:zenpixels-convert"]
+# adapter's OrientationHint baking (`orient::apply_orientation`) and zenmeta
+# for ISO 21496-1 jhgm gain-map parsing; zencodec itself is a non-optional dep,
+# so this flag only toggles the trait-impl code.
+zencodec = ["dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
 # Native HDR reconstruction for `GainMapRender::ReconstructHdr` (zencodec
-# adapter): SDR-base jhgm bundles get the gain map applied via ultrahdr-core
-# (linear f32/f16 output + CLL/MDCV envelope); HDR-base bundles return the
-# base, which already carries its own HDR signaling. Flips
-# `DecodeCapabilities::reconstructs_hdr()` to true. Without this feature,
-# ReconstructHdr downgrades to surfacing Components per the zencodec contract.
-reconstruct-hdr = ["zencodec", "decode", "dep:ultrahdr-core"]
+# adapter): SDR-base jhgm bundles get the gain map applied via
+# zenpixels-convert (`gainmap` feature) into linear f32/f16 output + CLL/MDCV
+# envelope; HDR-base bundles return the base, which already carries its own
+# HDR signaling. Flips `DecodeCapabilities::reconstructs_hdr()` to true.
+# Without this feature, ReconstructHdr downgrades to surfacing Components per
+# the zencodec contract.
+reconstruct-hdr = ["zencodec", "decode", "zenpixels-convert/gainmap"]
 # Enable zennode node definitions (EncodeJxl, DecodeJxl)
 # zennode = ["dep:zennode"]
 
@@ -185,6 +165,10 @@ debug = "line-tables-only"
 [[example]]
 name = "fleetbench_repro"
 required-features = ["encode", "__expert"]
+
+[[example]]
+name = "mem_probe_encode"
+required-features = ["encode"]
 
 [[example]]
 name = "metadata_rewrite_oracle"

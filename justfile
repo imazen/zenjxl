@@ -52,12 +52,12 @@ collection-api output:
     cargo public-api --manifest-path validation/collections/Cargo.toml -p zenjxl -sss --color never | rg 'zenjxl::collection' > "{{output}}"
 
 # Refresh our root build export without reading live sibling worktrees.
-# Caller prepares immutable dependency checkouts at the manifest's paths.
+# The manifest pins the immutable dependency sources.
 integration-validation-sync destination:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p "{{destination}}"
-    rsync -a --exclude .git --exclude .jj --exclude .workongoing --exclude target --exclude .zencodec --exclude Cargo.lock ./ "{{destination}}/"
+    rsync -a --exclude .git --exclude .jj --exclude .workongoing --exclude target --exclude Cargo.lock ./ "{{destination}}/"
 
 integration-validation:
     just integration-check
@@ -209,7 +209,7 @@ rendering-intent-check:
     cargo test --locked --lib --features zencodec metadata_cicp_round_trips_via_enum_color
     cargo clippy --locked --lib --features zencodec -- -D warnings
 
-# Exercise gain-map reconstruction against the pinned current ultrahdr source.
+# Exercise gain-map reconstruction via zenpixels-convert/gainmap.
 hdr-reconstruction-check:
     cargo test --locked --features reconstruct-hdr --test gain_map_render
     cargo clippy --locked --features reconstruct-hdr --lib -- -D warnings
