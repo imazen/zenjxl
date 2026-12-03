@@ -1909,13 +1909,58 @@ mod decoding {
         GainMapSource::new(bundle.gain_map_codestream, ImageFormat::Jxl, metadata)
     }
 
+    /// Exact `#![no_std]` `2^stops` in `f32` (bit-exact at integer stops,
+    /// `< 1e-7` relative error elsewhere).
+    #[cfg(feature = "reconstruct-hdr")]
+    pub(super) fn exp2_f32(stops: f32) -> f32 {
+        if !stops.is_finite() {
+            return if stops.is_sign_positive() {
+                f32::INFINITY
+            } else {
+                0.0
+            };
+        }
+        if stops >= 128.0 {
+            return f32::INFINITY;
+        }
+        if stops <= -150.0 {
+            return 0.0;
+        }
+        let s = f64::from(stops);
+        let mut k = s as i32;
+        if f64::from(k) > s {
+            k -= 1;
+        }
+        let f = s - f64::from(k);
+        let pow2_k = f64::from_bits(((k + 1023) as u64) << 52);
+        if f == 0.0 {
+            return pow2_k as f32;
+        }
+        // Degree-10 Taylor polynomial of exp(f * ln(2)) on f in [0, 1):
+        // truncation error <= ln(2)^11 / 11! < 4.5e-10 (< 0.004 f32 ULP).
+        let x = f * core::f64::consts::LN_2;
+        let p = 1.0
+            + x * (1.0
+                + x * (0.5
+                    + x * (1.0 / 6.0
+                        + x * (1.0 / 24.0
+                            + x * (1.0 / 120.0
+                                + x * (1.0 / 720.0
+                                    + x * (1.0 / 5040.0
+                                        + x * (1.0 / 40320.0
+                                            + x * (1.0 / 362_880.0
+                                                + x * (1.0 / 3_628_800.0))))))))));
+        (pow2_k * p) as f32
+    }
+
     /// Apply a jhgm gain map to the decoded base (`GainMapRender::ReconstructHdr`).
     ///
     /// jhgm bundles come in two directions (ISO 21496-1 headrooms decide):
     /// the JXL-typical HDR-base bundle (alternate is SDR) needs nothing — the
     /// decoded base already IS the HDR rendition with its own signaling — while
     /// an SDR-base bundle (Adobe-style) gets the gain map applied via
-    /// ultrahdr-core into linear f32 (or f16 when preferred) RGBA.
+    /// `zenpixels-convert` (`gainmap` feature) into linear f32 (or f16 when
+    /// preferred) RGBA.
     /// `None` target reconstructs at the gain map's encoded maximum
     /// (`alternate_hdr_headroom` is log2 of the alternate/SDR peak ratio).
     /// Malformed metadata or an unsupported gain-map form is an error — the
@@ -1934,7 +1979,13 @@ mod decoding {
         stop: &dyn Stop,
         alloc_pref: zencodec::resources::AllocPreference,
     ) -> Result<(zenpixels::PixelBuf, ImageInfo), At<JxlError>> {
-        use ultrahdr_core::gainmap::{HdrOutputFormat, apply_gainmap_slice};
+        use zenpixels_convert::gainmap::{
+            GainMapApplier, GainMapApplyConfig, GainMapOrientation, apply_gain_map_with,
+            full_reconstruction_headroom_stops,
+        };
+        use zenpixels_convert::{
+            Accelerators, AsStopReason, ConvertError, ConvertPolicy, StopOnly,
+        };
 
         let white = zenpixels::DiffuseWhite::BT2408;
 
@@ -1960,13 +2011,7 @@ mod decoding {
         if params.backward_direction() == Some(true)
             || params.direction() == Some(zencodec::gainmap::GainMapDirection::Reverse)
         {
-            let base_linear = zencodec::gainmap::GainMapMetadata::new(
-                params.channels(),
-                zencodec::gainmap::UnsignedFraction::ZERO,
-                params.base_hdr_headroom(),
-                params.application_space(),
-            )
-            .map_or(1.0, |m| ultrahdr_core::full_reconstruction_boost(&m));
+            let base_linear = exp2_f32(params.base_hdr_headroom().to_f32());
             if target_headroom.is_some_and(|target| target < base_linear) {
                 // The lower-display path needs a verified HDR-base EOTF and
                 // gain-application basis before accepting the request.
@@ -1979,6 +2024,11 @@ mod decoding {
         if params.application_space() != zencodec::gainmap::GainMapColorSpace::Base {
             return Err(whereat::at!(JxlError::UnsupportedOperation(
                 UnsupportedOperation::PixelFormat
+            )));
+        }
+        if base.format().color().alpha() == zenpixels::AlphaMode::Premultiplied {
+            return Err(whereat::at!(JxlError::InvalidInput(
+                "ReconstructHdr: gain-map reconstruction requires straight or opaque alpha".into()
             )));
         }
 
@@ -2009,64 +2059,100 @@ mod decoding {
                 )));
             }
         };
-        let gm = ultrahdr_core::GainMap {
-            width: gm_pixels.width(),
-            height: gm_pixels.height(),
-            channels,
-            data: gm_pixels
-                .into_vec()
-                .map_err(|error| whereat::at!(JxlError::OutOfMemory(error.to_string())))?,
-        };
+        // `DualLayerHdrView` requires numeric `ColorSpace::Untagged` on the gain-map layer.
+        let gm_pixels = gm_pixels
+            .relabel_color(zenpixels::ColorSpace::Untagged {
+                total_channels: channels,
+                alpha: zenpixels::AlphaMode::None,
+            })
+            .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
+
+        let dual = zenpixels::DualLayerHdrView::new(
+            base.as_view(),
+            gm_pixels.as_view(),
+            params,
+            None,
+            zenpixels::Orientation::Identity,
+        )
+        .map_err(|e| {
+            whereat::at!(JxlError::InvalidInput(alloc::format!(
+                "ReconstructHdr: invalid dual-layer gain-map view: {e}"
+            )))
+        })?;
 
         // Output form: honor an f16 preference; default linear f32 RGBA.
         let wants_f16 = preferred
             .iter()
             .any(|d| d.layout().sample() == zenpixels::SampleType::F16);
-        let format = if wants_f16 {
-            HdrOutputFormat::LinearF16
+        let dst_layout = if wants_f16 {
+            zenpixels::SampleLayout::RGBAF16
         } else {
-            HdrOutputFormat::LinearFloat
+            zenpixels::SampleLayout::RGBAF32
+        };
+        let dst_alpha = if base.format().layout().order().has_alpha_slot() {
+            base.format().color().alpha()
+        } else {
+            zenpixels::AlphaMode::Straight
         };
 
-        let capacity = ultrahdr_core::full_reconstruction_boost(&params);
-        let display_boost = target_headroom.unwrap_or(capacity).max(1.0);
-        // Ultra HDR's F32 kernel takes RGBA. Fill the alpha lane without a
-        // transfer, gamut change, or quantization for native linear RGB bases.
-        let view = base.as_view();
-        let rgba;
-        let view = if view.format().layout() == zenpixels::SampleLayout::RGBF32 {
-            use zenpixels_convert::{ConvertPolicy, PixelConvertExt};
-            let spec = PixelFormat::new(
-                zenpixels::SampleLayout::RGBAF32,
-                view.format()
-                    .color()
-                    .clone()
-                    .with_alpha(zenpixels::AlphaMode::Straight),
-            )
-            .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
-            rgba = view
-                .convert_to_with_peak(
-                    &spec,
-                    &ConvertPolicy::default(),
-                    zenpixels::PeakSource::Measured,
-                )
-                .map_err(|e| {
-                    if matches!(e.error(), zenpixels_convert::ConvertError::AllocationFailed) {
-                        whereat::at!(JxlError::OutOfMemory(e.to_string()))
-                    } else {
-                        whereat::at!(JxlError::InvalidInput(e.to_string()))
-                    }
-                })?;
-            rgba.as_view()
-        } else {
-            view
-        };
-        let hdr =
-            apply_gainmap_slice(view, &gm, &params, display_boost, format, stop).map_err(|e| {
+        let map_convert_err = |e: whereat::At<ConvertError>| -> At<JxlError> {
+            if let Some(reason) = e.error().as_stop_reason() {
+                whereat::at!(JxlError::Cancelled(reason))
+            } else if matches!(e.error(), ConvertError::AllocationFailed) {
+                whereat::at!(JxlError::OutOfMemory(e.to_string()))
+            } else {
                 whereat::at!(JxlError::InvalidInput(alloc::format!(
                     "ReconstructHdr: gain-map apply failed: {e}"
                 )))
-            })?;
+            }
+        };
+
+        let mut config = match target_headroom {
+            None => GainMapApplyConfig::alternate_rendition(),
+            Some(boost) => GainMapApplyConfig::from_display_boost_linear(boost.max(1.0)),
+        }
+        .with_orientation(GainMapOrientation::RequireIdentity)
+        .with_policy(ConvertPolicy::working_linear().with_accelerators(Accelerators::ALL));
+
+        let dst_color = match base.format().color() {
+            zenpixels::ColorSpace::Rgb { primaries, .. }
+                if *primaries != zenpixels::Primaries::Unknown =>
+            {
+                zenpixels::ColorSpace::Rgb {
+                    primaries: *primaries,
+                    transfer: zenpixels::Transfer::Linear,
+                    range: zenpixels::SignalRange::Full,
+                    alpha: dst_alpha,
+                    diffuse_white: Some(white),
+                }
+            }
+            zenpixels::ColorSpace::RgbCustom { primaries, .. } => {
+                zenpixels::ColorSpace::RgbCustom {
+                    primaries: primaries.clone(),
+                    transfer: zenpixels::Transfer::Linear,
+                    range: zenpixels::SignalRange::Full,
+                    alpha: dst_alpha,
+                    diffuse_white: Some(white),
+                }
+            }
+            _ => {
+                let probe = GainMapApplier::for_view(&dual, &config).map_err(map_convert_err)?;
+                probe
+                    .destination_format()
+                    .color()
+                    .clone()
+                    .with_alpha(dst_alpha)
+                    .with_diffuse_white(white)
+            }
+        };
+        let dst_spec = PixelFormat::new(dst_layout, dst_color)
+            .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
+        config = config.with_destination_format(dst_spec);
+
+        let pulse = StopOnly::borrowed(stop);
+        let hdr = apply_gain_map_with(&dual, &config, Some(&pulse)).map_err(map_convert_err)?;
+
+        let capacity = exp2_f32(full_reconstruction_headroom_stops(&params));
 
         // CTA-861 / H.274 MaxCLL and MaxFALL measure MaxRGB in the output's
         // native primaries. The mastering peak is the nominal alternate-image
@@ -2340,8 +2426,9 @@ mod decoding {
         ///
         /// With the `reconstruct-hdr` feature (`reconstructs_hdr()` is
         /// `true`), `ReconstructHdr` applies natively: an SDR-base bundle
-        /// gets the gain map applied via ultrahdr-core into linear f32/f16
-        /// RGBA with a content-light-level / mastering-display envelope; an
+        /// gets the gain map applied via `zenpixels-convert` (`gainmap`
+        /// feature) into linear f32/f16 RGBA with a content-light-level /
+        /// mastering-display envelope; an
         /// HDR-base bundle (JXL-typical) returns the base, which already
         /// carries its own HDR signaling. Without the feature,
         /// `ReconstructHdr` downgrades to surfacing
@@ -5334,5 +5421,31 @@ mod tests {
             "peak must grow with area"
         );
         assert!(el.wall_ms().unwrap() >= es.wall_ms().unwrap());
+    }
+
+    #[cfg(feature = "reconstruct-hdr")]
+    #[test]
+    fn exp2_f32_matches_exact_and_fractional_stops() {
+        for (stops, expected) in [
+            (0.0f32, 1.0f32),
+            (1.0, 2.0),
+            (2.0, 4.0),
+            (3.0, 8.0),
+            (-1.0, 0.5),
+            (-2.0, 0.25),
+        ] {
+            assert_eq!(decoding::exp2_f32(stops), expected, "integer stop {stops}");
+        }
+        for stops in [-3.25f32, -0.5, 0.25, 0.5, 1.5, 2.32, 4.75] {
+            let got = decoding::exp2_f32(stops);
+            let want = 2.0f32.powf(stops);
+            let rel = (got - want).abs() / want.max(1e-30);
+            assert!(
+                rel < 1e-6,
+                "stops={stops}: got={got}, want={want}, rel={rel}"
+            );
+        }
+        assert_eq!(decoding::exp2_f32(f32::INFINITY), f32::INFINITY);
+        assert_eq!(decoding::exp2_f32(f32::NEG_INFINITY), 0.0);
     }
 }

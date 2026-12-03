@@ -39,10 +39,8 @@ jxl-encoder = { version = "0.4.0", optional = true, default-features = false, fe
 # (jpeg-lossy feature). That feature explicitly enables zenjpeg metadata
 # for its quality probe; default features remain disabled.
 zenjpeg = { version = "0.9.0", optional = true, default-features = false }
-# Gain-map application for GainMapRender::ReconstructHdr (reconstruct-hdr
-# feature). Pure gain-map math; jhgm ISO 21496-1 parameter parsing comes
-# from zenmeta. f16 output is an explicit opt-in on the strided 0.6 API.
-ultrahdr-core = { version = "0.6.0", optional = true, default-features = false, features = ["std", "f16"] }
+# Gain-map reconstruction (`reconstruct-hdr`) uses `zenpixels-convert/gainmap`
+# with ISO 21496-1 parameter parsing from `zenmeta`.
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
 
 # Unpublished paired contract and native backends, pinned for reproducible CI.
@@ -50,6 +48,8 @@ ultrahdr-core = { version = "0.6.0", optional = true, default-features = false, 
 [patch.crates-io]
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
+# Transitive patch for jxl-encoder/jpeg-reencoding -> hdr-gainmap; zenjxl itself
+# no longer depends on ultrahdr-core (reconstruct-hdr uses zenpixels-convert/gainmap).
 ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
 jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "77b3532d76e7486e32e5f1bfbfa27b0531e5d064" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "0a2d8858a4aa4e13e06b9e9e4f512bf86df44388" }
@@ -125,12 +125,13 @@ __expert = ["encode", "jxl-encoder/__expert"]
 # so this flag only toggles the trait-impl code.
 zencodec = ["dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
 # Native HDR reconstruction for `GainMapRender::ReconstructHdr` (zencodec
-# adapter): SDR-base jhgm bundles get the gain map applied via ultrahdr-core
-# (linear f32/f16 output + CLL/MDCV envelope); HDR-base bundles return the
-# base, which already carries its own HDR signaling. Flips
-# `DecodeCapabilities::reconstructs_hdr()` to true. Without this feature,
-# ReconstructHdr downgrades to surfacing Components per the zencodec contract.
-reconstruct-hdr = ["zencodec", "decode", "dep:ultrahdr-core"]
+# adapter): SDR-base jhgm bundles get the gain map applied via
+# zenpixels-convert (`gainmap` feature) into linear f32/f16 output + CLL/MDCV
+# envelope; HDR-base bundles return the base, which already carries its own
+# HDR signaling. Flips `DecodeCapabilities::reconstructs_hdr()` to true.
+# Without this feature, ReconstructHdr downgrades to surfacing Components per
+# the zencodec contract.
+reconstruct-hdr = ["zencodec", "decode", "zenpixels-convert/gainmap"]
 # Enable zennode node definitions (EncodeJxl, DecodeJxl)
 # zennode = ["dep:zennode"]
 

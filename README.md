@@ -144,7 +144,7 @@ level it would in a JPEG encoder. Convenience wrappers
 
 **JPEG recompression** -- With the `jpeg-lossy` feature, `jpeg_lossy::recompress_jpeg_lossy_target()` recompresses an existing JPEG to JPEG XL toward a perceptual-quality target. Three paths: coefficient-domain `Coarsen` (re-quantize the source's own DCT coefficients — no re-encode), full `Reencode` (decode and re-encode through VarDCT), and `Auto` (run both to the target, keep the smaller). The closed loop is metric-agnostic — you supply the scorer over decoded RGB8 — so it can target zensim, butteraugli, SSIMULACRA2, or any metric.
 
-**Gain maps** -- Decode extracts `GainMapBundle` from `jhgm` container boxes (ISO 21496-1). Encode can append gain map boxes to existing codestreams. With the `reconstruct-hdr` feature, the zencodec decode adapter applies an SDR-base gain map to reconstruct an HDR image (linear f32/f16 output with a CLL/MDCV envelope) via [ultrahdr-core](https://github.com/imazen/ultrahdr).
+**Gain maps** -- Decode extracts `GainMapBundle` from `jhgm` container boxes (ISO 21496-1). Encode can append gain map boxes to existing codestreams. With the `reconstruct-hdr` feature, the zencodec decode adapter applies an SDR-base gain map to reconstruct an HDR image (linear f32/f16 output with a CLL/MDCV envelope) via [zenpixels-convert](https://github.com/imazen/zenpixels).
 
 **HDR metadata** -- `JxlInfo` exposes `intensity_target`, `min_nits`, `relative_to_max_display`, and `linear_below` from the JXL tone mapping header.
 

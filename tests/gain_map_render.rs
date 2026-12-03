@@ -546,3 +546,32 @@ fn reconstructs_the_stored_gain_grid_before_correcting_orientation() {
     assert_eq!(corrected.hdr(), stored.hdr());
     assert_eq!(corrected.origin(), stored.origin());
 }
+
+#[cfg(feature = "reconstruct-hdr")]
+#[test]
+fn reconstruct_honors_f16_preferred_format() {
+    use zencodec::gainmap::GainMapRender;
+    let data = jhgm_fixture();
+    let out = JxlDecoderConfig::new()
+        .job()
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .decoder(
+            data.as_slice().into(),
+            &[zenpixels::PixelFormat::RGBAF16_LINEAR],
+        )
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(
+        out.pixels().format().layout(),
+        zenpixels::SampleLayout::RGBAF16
+    );
+    assert_eq!(
+        out.info().source_color.diffuse_white,
+        Some(zenpixels::DiffuseWhite::BT2408)
+    );
+    assert!(out.info().source_color.content_light_level.is_some());
+    assert!(out.info().source_color.mastering_display.is_some());
+}
