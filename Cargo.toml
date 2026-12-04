@@ -48,10 +48,7 @@ zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 [patch.crates-io]
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
-# Transitive patch for jxl-encoder/jpeg-reencoding -> hdr-gainmap; zenjxl itself
-# no longer depends on ultrahdr-core (reconstruct-hdr uses zenpixels-convert/gainmap).
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "fc0e81a94765e8cd18bcc081ba960323e04486d0" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "77b3532d76e7486e32e5f1bfbfa27b0531e5d064" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "3bb03416a8de6e9057088898c392893b0f5f9402" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "0a2d8858a4aa4e13e06b9e9e4f512bf86df44388" }
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e1c366b089b29511ef66f1b5af5d9e208dbff5d1" }
 butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
