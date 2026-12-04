@@ -1,20 +1,33 @@
 name: CI
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main, review/zenmeta-integration]
+    tags:
+      - "v*"
   pull_request:
-    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or commit SHA to test (defaults to workflow ref)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or commit SHA to check out (used by /ci PR comments)"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      CODECOV_TOKEN:
+        required: false
 
 concurrency:
-  # `github.head_ref` is set ONLY on pull_request events. On a push it is
-  # empty, so the group fell through to `github.run_id` — unique per run,
-  # so pushes never collided and nothing was ever cancelled. `github.ref`
-  # is set on both event types (`refs/heads/main` on push,
-  # `refs/pull/N/merge` on a PR), so PR behaviour is unchanged while
-  # consecutive pushes to a branch now supersede each other.
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Using `inputs.ref || github.ref` keeps concurrent /ci runs on different PRs
+  # isolated while superseding repeated triggers for the same ref.
+  group: ${{ github.workflow }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -26,6 +39,7 @@ env:
 jobs:
   collections:
     name: Collections (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -33,6 +47,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-11-arm]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -46,6 +62,7 @@ jobs:
   # Base tests (no-default-features, zencodec) — run on all platforms.
   test-base:
     name: Base (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -53,6 +70,8 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - name: Check out the shared contract revision
         uses: actions/checkout@v7
         with:
@@ -83,6 +102,7 @@ jobs:
   # zenjxl-decoder repr(transparent) issue.
   test-features:
     name: Features (${{ matrix.os }})
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -90,6 +110,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - name: Clone zenjxl-decoder (test resources)
         shell: bash
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
@@ -118,11 +140,14 @@ jobs:
 
   i686:
     name: Test (i686 cross)
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-latest
     env:
       CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - name: Check out the shared contract revision
         uses: actions/checkout@v7
         with:
@@ -155,9 +180,12 @@ jobs:
 
   wasm:
     name: WASM
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - name: Check out the shared contract revision
         uses: actions/checkout@v7
         with:
@@ -176,9 +204,12 @@ jobs:
 
   clippy:
     name: Clippy
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - name: Check out the shared contract revision
         uses: actions/checkout@v7
         with:
@@ -208,9 +239,12 @@ jobs:
 
   fmt:
     name: Format
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -219,9 +253,12 @@ jobs:
 
   msrv:
     name: MSRV
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - name: Check out the shared contract revision
         uses: actions/checkout@v7
         with:
@@ -241,9 +278,12 @@ jobs:
 
   coverage:
     name: Coverage
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || '' }}
       - name: Clone zenjxl-decoder (test resources)
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
       - name: Check out the shared contract revision
