@@ -104,7 +104,7 @@ api-doc-check:
 sweep-validate:
     CODEC_CORPUS_DIR="${CODEC_CORPUS_DIR:-$HOME/work/codec-eval/codec-corpus}" \
     GIT_COMMIT="$(git rev-parse --short HEAD)" \
-    cargo run --release --example sweep_validate --features __expert -- \
+    cargo run --release --example sweep_validate --features __expert,zencodec -- \
         --out "benchmarks/sweep_validate_jxl_$(date +%F).tsv"
 
 # Test feature permutations (requires local path deps for encode/decode)

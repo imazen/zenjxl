@@ -55,7 +55,7 @@
 //! | gaborish | bool | default, off | effort-profile default; user-disableable mode |
 //! | ans | bool | default, off | `with_ans`; off = prefix coding |
 //! | progressive | enum | Single, QuantizedAcFullAc, DcVlfLfAc | `ProgressiveMode` variants |
-//! | faster_decoding | 0–4 | lossy: 0, 4; lossless: 0, 2 | libjxl tiers. Lossy tier 2 = patches-off only, which never fires on photo content (validated inert); lossless tier 2 forces small groups (live; byte-aliases `group_size_shift = 0`) |
+//! | faster_decoding | 0–4 | lossy: 0, 4; lossless: 0, 2 | Native tiers. VarDCT tiers simplify entropy and can suppress large transforms and filters. Modular tier 2 selects small groups when the size is automatic. |
 //! | noise | bool | off, on | `with_noise` synthesis |
 //! | alpha (lossy, CLASS-CONDITIONAL) | [`AlphaCoding`](crate::sweep::AlphaCoding) | `modes_full_alpha` only: Lossless, Quantized(2), Quantized(10), Squeezed(2), Squeezed(10) | `with_alpha_distance` + `with_alpha_squeeze`. The alpha quantizer is `q = floor(0.025·d·bitdepth_correction·0.35·1.1·163.84)` (jxl-encoder `compute_extra_pixel_quantizer`, libjxl `enc_modular.cc:973-1027`), so at 8-bit alpha `d = 2 → q = 3`, `d = 10 → q = 15`, and **`d ≤ 1.0 → q = 1 ≡ Lossless`** (the neutral-value no-op spelling — measured byte-identical 2026-08-28; never curate it). Squeezed = the responsive=1 Haar path (upstream chunk 2/2.b/3 — engaged only with `d > 0` AND a non-constant alpha plane). Byte-inert without an alpha plane — see the class-conditional note below |
 //! | keep_invisible (lossy, CLASS-CONDITIONAL) | bool | `modes_full_alpha` only: false, true | `with_keep_invisible(true)` = skip the `SimplifyInvisible` pre-pass (libjxl `cparams.keep_invisible`). Live only with alpha = 0 pixels present; measured 2026-08-28: +50..+100 % bytes on a sprite with noisy RGB under its transparent background |
@@ -95,11 +95,9 @@
 //! `butteraugli_iters` and the perceptual-loop family (feature-gated,
 //! interacts with `butteraugli-loop` builds), container/metadata knobs
 //! (orthogonal to encode params; pinned by the harness), threading
-//! knobs (must be byte-neutral; pinned to 1 thread in harnesses —
-//! CAVEAT: upstream's default `SectionedTrees::Auto` consults the
-//! thread count at lossless e≤7 on `parallel` builds, and
-//! `sectioned_trees` is not hashed here; see `docs/VARIANT_GENERATION.md`
-//! §4 and `tests/parallel_determinism.rs`, open decision on #8).
+//! knobs (pinned to one worker in the harness). The fingerprint records
+//! the native Modular tree policy, including whether its automatic mode
+//! can select local trees when the job runs in parallel.
 //!
 //! **Class-conditional axes** (playbook pattern 10, third lie): the
 //! alpha knobs — lossy [`LossyVariant::alpha`](crate::sweep::LossyVariant::alpha)
@@ -129,6 +127,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use core::hash::{Hash, Hasher};
+
+use crate::resolved_state::{Fingerprint, ResolvedState, float_bits};
 use jxl_encoder::ANSHistogramStrategy;
 use jxl_encoder::api::EncoderStrategy;
 use jxl_encoder::{
@@ -362,9 +363,7 @@ pub struct LosslessVariant {
     /// Modular group dimension `128 << shift`; `None` = 256 default.
     pub group_size_shift: Option<u8>,
     /// libjxl `--faster_decoding` tier 0–4. Tier 2 forces small groups
-    /// on the modular path (its output aliases `group_size_shift =
-    /// Some(0)` — distinct fingerprints, identical bytes; an accepted
-    /// under-merge).
+    /// on the modular path when no explicit group size is set.
     pub faster_decoding: u8,
     /// Palette-transform colour cap (`with_modular_palette_colors`).
     /// `None` = built-in 1024 default (palette detection runs whenever
@@ -1218,16 +1217,10 @@ pub struct SweepCell {
     /// generic-quality grid. `None` for lossless cells and
     /// [`QualityGrid::ExplicitDistance`] cells.
     pub quality: Option<f32>,
-    /// Byte-identity fingerprint of the resolved state. Cells with
-    /// equal fingerprints produce identical bytes for the same input.
+    /// Resolved native settings and explicit expert choices.
     pub fingerprint: u64,
-    /// Encode-COMPUTE dedup key: the byte-affecting RESOLVED encoder
-    /// state (effort schedule + overrides via `resolved_profile()`),
-    /// with effort-inert value-knobs canonicalized. Distinct from
-    /// `fingerprint` (the per-knobset identity used for row dedup):
-    /// many input knobsets share one `encode_fingerprint` and encode
-    /// once, then fan out to a row per input knobset. See
-    /// [`encode_fingerprint`].
+    /// Encode deduplication key for a fixed input and encode job.
+    /// Verified scheduling aliases share this key. See [`encode_fingerprint`].
     pub encode_fingerprint: u64,
     /// Ids of candidate cells merged into this one (identical
     /// fingerprints).
@@ -1613,9 +1606,9 @@ impl LossyVariant {
         if let EncoderStrategy::Custom(c) = &self.strategy {
             // Compact content hash keeps custom-bundle ids unique
             // without leaking the whole Debug dump into every row.
-            let mut h = Fnv::new();
+            let mut h = Fingerprint::new();
             h.write(format!("{c:?}").as_bytes());
-            s.push_str(&format!("#{:04x}", h.0 & 0xffff));
+            s.push_str(&format!("#{:04x}", h.finish() & 0xffff));
         }
         if self.encoder_mode == EncoderMode::Experimental {
             s.push_str("-exp");
@@ -1840,12 +1833,11 @@ fn cross(
                     deviations: u8,
                     cells: &mut Vec<SweepCell>,
                     merged: &mut usize| {
-        let fp = fingerprint(&cell_variant);
+        let (fp, efp) = fingerprints(&cell_variant);
         if let Some(&idx) = by_fingerprint.get(&fp) {
             cells[idx].aliases.push(id);
             *merged += 1;
         } else {
-            let efp = encode_fingerprint(&cell_variant);
             by_fingerprint.insert(fp, cells.len());
             cells.push(SweepCell {
                 id,
@@ -2118,403 +2110,116 @@ pub fn lossless_params_by_label(label: &str) -> Option<NamedLosslessParams> {
 
 // ============================================================================
 
-struct Fnv(u64);
-impl Fnv {
-    fn new() -> Self {
-        Fnv(0xcbf2_9ce4_8422_2325)
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    fn u8(&mut self, v: u8) {
-        self.write(&[v]);
-    }
-    fn u16(&mut self, v: u16) {
-        self.write(&v.to_le_bytes());
-    }
-    fn u32(&mut self, v: u32) {
-        self.write(&v.to_le_bytes());
-    }
-    fn f32(&mut self, v: f32) {
-        self.write(&v.to_bits().to_le_bytes());
-    }
-    fn opt_bool(&mut self, v: Option<bool>) {
-        match v {
-            None => self.u8(0),
-            Some(false) => self.u8(1),
-            Some(true) => self.u8(2),
-        }
-    }
-    fn opt_u8(&mut self, v: Option<u8>) {
-        match v {
-            None => self.u8(0),
-            Some(x) => {
-                self.u8(1);
-                self.u8(x);
-            }
-        }
-    }
-    fn opt_f32(&mut self, v: Option<f32>) {
-        match v {
-            None => self.u8(0),
-            Some(x) => {
-                self.u8(1);
-                self.f32(x);
-            }
-        }
-    }
-    fn i64(&mut self, v: i64) {
-        self.write(&v.to_le_bytes());
-    }
-    fn opt_i64(&mut self, v: Option<i64>) {
-        match v {
-            None => self.u8(0),
-            Some(x) => {
-                self.u8(1);
-                self.i64(x);
-            }
-        }
-    }
-}
-
-/// Byte-identity fingerprint of a variant's resolved state.
+/// Fingerprint of the resolved native config and explicit expert overrides.
 ///
-/// Two variants with equal fingerprints produce identical bytes for the
-/// same input image (with identical pinned constants: container mode,
-/// metadata, thread count). Built from the RESOLVED state, so it sees
-/// through aliases:
-///
-/// - generic quality is fully mediated by the resolved distance
-///   ([`resolve_distance_for_quality`] is the same chain the encoder
-///   runs) — the q ≤ 20 calibration plateau and quality-vs-distance
-///   spellings of the same distance merge;
-/// - `gather_dedup_phase3` is NOT hashed: jxl-encoder documents it as
-///   byte-neutral (it changes the gather-dedup table implementation,
-///   not the post-`pre_quantize` sort path that determines bytes) both
-///   when `gather_dedup` is off (inert prerequisite) and when it is on.
-///   `examples/sweep_validate.rs` proves this with encode pairs; if a
-///   future jxl-encoder falsifies it, add it to the hash and bump the
-///   axes.
-/// - `tree_parallel_*` knobs and `smart_fanout` are scheduling-only by
-///   upstream design (parallel tree learning is bitstream-equivalent);
-///   they are not sweep axes and are not hashed. The harness encodes
-///   alias pairs to keep that claim honest.
-///
-/// Everything else output-plausible IS hashed — including search-bound
-/// knobs (`lossy_search_seeds`, `tree_learn_seeds`,
-/// `ans_histogram_strategy_vardct`, `gather_dedup`,
-/// `use_streaming_dedup`, `lloyd_max_buckets`): zenjpeg's
-/// `TrellisSpeedMode` lesson is that "output-neutral by construction"
-/// claims about search knobs are usually wrong, so neutrality must be
-/// proven by encode before an exclusion lands here.
-///
-/// Note: overrides equal to the effort-derived default (e.g.
-/// `nb_rcts_to_try: Some(7)` at e7) do NOT merge with `None` — the
-/// per-effort defaults are not exposed by jxl-encoder, so this
-/// fingerprint under-merges rather than risking a false merge.
+/// The native state is shared with the zencodec operating-point adapter.
+/// This key assumes the same input raster, native default color, absent job
+/// metadata, and the thread and memory policy used by the native config.
+/// An explicit expert override carries identity even when it picks the
+/// default value. Labels and generic-quality spellings carry no identity.
 #[must_use]
 pub fn fingerprint(variant: &SweepVariant) -> u64 {
-    let mut h = Fnv::new();
-    match variant {
-        SweepVariant::Lossy(v) => {
-            h.u8(1);
-            h.f32(v.distance);
-            h.u8(v.effort);
-            h.u8(match v.encoder_mode {
-                EncoderMode::Reference => 0,
-                EncoderMode::Experimental => 1,
-            });
-            match &v.strategy {
-                EncoderStrategy::Libjxl => h.u8(0),
-                EncoderStrategy::LeanFaster => h.u8(1),
-                EncoderStrategy::Zenjxl => h.u8(2),
-                EncoderStrategy::Aggressive => h.u8(3),
-                EncoderStrategy::Custom(c) => {
-                    h.u8(4);
-                    h.write(format!("{c:?}").as_bytes());
-                }
-            }
-            h.opt_bool(v.gaborish);
-            h.u8(v.epf_level as u8);
-            h.u8(match v.progressive {
-                ProgressiveMode::Single => 0,
-                ProgressiveMode::QuantizedAcFullAc => 1,
-                ProgressiveMode::DcVlfLfAc => 2,
-            });
-            h.u8(u8::from(v.noise));
-            h.u8(v.faster_decoding);
-            h.opt_bool(v.ans);
-            hash_alpha(&mut h, v.alpha);
-            h.u8(u8::from(v.keep_invisible));
-
-            let p = &v.internal.params;
-            h.opt_bool(p.try_dct16);
-            h.opt_bool(p.try_dct32);
-            h.opt_bool(p.try_dct64);
-            h.opt_bool(p.try_dct4x8_afv);
-            h.opt_u8(p.fine_grained_step);
-            h.opt_f32(p.k_info_loss_mul_base);
-            match &p.entropy_mul_table {
-                None => h.u8(0),
-                Some(t) => {
-                    h.u8(1);
-                    for x in [
-                        t.dct8, t.dct4x4, t.dct4x8, t.identity, t.dct2x2, t.afv, t.dct16x8,
-                        t.dct16x16, t.dct16x32, t.dct32x32, t.dct64x32, t.dct64x64,
-                    ] {
-                        h.f32(x);
-                    }
-                }
-            }
-            h.opt_bool(p.cfl_two_pass);
-            h.opt_bool(p.chromacity_adjustment);
-            h.opt_bool(p.patch_ref_tree_learning);
-            h.opt_bool(p.non_aligned_eval);
-            h.opt_bool(p.enhanced_clustering_vardct);
-            match p.ans_histogram_strategy_vardct {
-                None => h.u8(0),
-                Some(ANSHistogramStrategy::Fast) => h.u8(1),
-                Some(ANSHistogramStrategy::Approximate) => h.u8(2),
-                Some(ANSHistogramStrategy::Precise) => h.u8(3),
-            }
-            h.opt_f32(p.k_ac_quant);
-            h.opt_u8(p.lossy_search_seeds);
-        }
-        SweepVariant::Lossless(v) => {
-            h.u8(2);
-            h.u8(v.effort);
-            h.u8(match v.encoder_mode {
-                EncoderMode::Reference => 0,
-                EncoderMode::Experimental => 1,
-            });
-            h.opt_u8(v.predictor);
-            h.opt_u8(v.group_size_shift);
-            h.u8(v.faster_decoding);
-
-            let p = &v.internal.params;
-            h.opt_u8(p.nb_rcts_to_try);
-            match &p.forced_rct {
-                None => h.u8(0),
-                Some(rct) => {
-                    h.u8(1);
-                    h.write(format!("{rct:?}").as_bytes());
-                }
-            }
-            h.opt_u8(p.wp_num_param_sets);
-            match p.tree_max_buckets {
-                None => h.u8(0),
-                Some(x) => {
-                    h.u8(1);
-                    h.u16(x);
-                }
-            }
-            h.opt_u8(p.tree_num_properties);
-            h.opt_f32(p.tree_threshold_base);
-            h.opt_f32(p.tree_sample_fraction);
-            match p.tree_max_samples_fixed {
-                None => h.u8(0),
-                Some(x) => {
-                    h.u8(1);
-                    h.u32(x);
-                }
-            }
-            h.opt_bool(p.use_streaming_dedup);
-            h.opt_bool(p.gather_dedup);
-            // gather_dedup_phase3: deliberately NOT hashed (see fn docs).
-            // tree_parallel_{max_depth, floor, root_threshold,
-            // small_image_fallback}: deliberately NOT hashed (see fn
-            // docs).
-            h.opt_u8(p.tree_learn_seeds);
-            h.opt_bool(p.lloyd_max_buckets);
-            h.opt_i64(v.palette_colors);
-            h.u8(u8::from(v.zero_invisible));
-        }
-    }
-    h.0
+    fingerprints(variant).0
 }
 
-/// Hash the alpha-coding spelling (tag + distance). The spelling, not a
-/// canonicalised "active form": the neutral band of `Quantized(d)` is
-/// `floor(1.577·d·bitdepth_correction) ≤ 1`, which depends on the alpha
-/// bit depth — image-side state a config-level fingerprint cannot see
-/// (8-bit: `d ≤ 1.0`; 16-bit: only `d < 0.0025`). Curation keeps the
-/// neutral spellings out instead (`alpha_axes_carry_no_neutral_spelling`).
-fn hash_alpha(h: &mut Fnv, alpha: AlphaCoding) {
-    match alpha {
-        AlphaCoding::Lossless => h.u8(0),
-        AlphaCoding::Quantized(d) => {
-            h.u8(1);
-            h.f32(d);
-        }
-        AlphaCoding::Squeezed(d) => {
-            h.u8(2);
-            h.f32(d);
-        }
-    }
-}
-
-/// ENCODE-dedup fingerprint: the BYTE-AFFECTING resolved encoder state, with
-/// effort-inert *value* knobs canonicalized away.
+/// Encode deduplication key for a fixed input and encode job.
 ///
-/// Distinct from [`fingerprint`] (the per-knobset IDENTITY fp — every input
-/// knobset stays a separate cell/row so the parquet keeps one row per
-/// knobset). This is the COMPUTE-dedup key: two cells with the same
-/// `encode_fingerprint` produce byte-identical output (validated: e1≡e2; a
-/// downgrade-probe below its effort gate ≡ the default at that effort), so the
-/// encode runs once and fans out to every input knobset sharing it.
-///
-/// `LossyConfig`/`LosslessConfig::resolved_profile()` already applies the
-/// effort schedule + `__expert`/sparse overrides + `faster_decoding`, so the
-/// resolved BOOLEAN/feature knobs are already canonical (a below-gate override
-/// resolves to the same value as the default) and are hashed directly. The
-/// *value* knobs (`k_ac_quant`, `entropy_mul_table`, `k_info_loss_mul_base`,
-/// `fine_grained_step`, `ans_histogram_strategy_vardct`) are written to the
-/// override value regardless of effort, so they are hashed ONLY when their
-/// activating flag is set (else skipped). `butteraugli_iters` IS hashed — it
-/// keeps e8/e9/e10/e11/e12 distinct under the butteraugli-loop build.
+/// Starts from the same resolved native state as [`fingerprint`].
+/// Scheduling-only tree settings and the gather table implementation
+/// preserve their verified compute aliases. Other expert requests are
+/// retained conservatively, including settings that may be inert on a
+/// particular image or effort. See `examples/sweep_validate.rs`.
 #[must_use]
 pub fn encode_fingerprint(variant: &SweepVariant) -> u64 {
-    let mut h = Fnv::new();
+    fingerprints(variant).1
+}
+
+fn fingerprints(variant: &SweepVariant) -> (u64, u64) {
     match variant {
-        SweepVariant::Lossy(v) => {
-            h.u8(1);
-            h.f32(v.distance);
-            let p = v.build().resolved_profile();
-
-            // Resolved boolean/feature knobs — schedule-canonical, hash directly.
-            h.u8(u8::from(p.use_ans));
-            h.u8(u8::from(p.gaborish));
-            h.u8(u8::from(p.ac_strategy_enabled));
-            h.u8(u8::from(p.use_adaptive_quant));
-            h.u8(u8::from(p.try_dct16));
-            h.u8(u8::from(p.try_dct32));
-            h.u8(u8::from(p.try_dct64));
-            h.u8(u8::from(p.try_dct4x8_afv));
-            h.u8(u8::from(p.non_aligned_eval));
-            h.u8(u8::from(p.chromacity_adjustment));
-            h.u8(u8::from(p.cfl_two_pass));
-            h.u8(u8::from(p.patches));
-            h.u8(u8::from(p.patch_ref_tree_learning));
-            h.u8(u8::from(p.lz77));
-            h.u8(u8::from(p.enhanced_clustering_vardct));
-            h.u32(p.butteraugli_iters); // keeps e8..e12 distinct under butteraugli-loop
-            h.u8(p.extra_dc_precision);
-
-            // VALUE knobs — resolved to the override value even when byte-inert,
-            // so gate on the flag that actually consumes them.
-            if p.use_ans {
-                h.u8(match p.ans_histogram_strategy_vardct {
-                    ANSHistogramStrategy::Fast => 1,
-                    ANSHistogramStrategy::Approximate => 2,
-                    ANSHistogramStrategy::Precise => 3,
-                });
-            }
-            if p.ac_strategy_enabled {
-                h.f32(p.k_info_loss_mul_base);
-                let t = &p.entropy_mul_table;
-                for x in [
-                    t.dct8, t.dct4x4, t.dct4x8, t.identity, t.dct2x2, t.afv, t.dct16x8, t.dct16x16,
-                    t.dct16x32, t.dct32x32, t.dct64x32, t.dct64x64,
-                ] {
-                    h.f32(x);
-                }
-            }
-            if p.non_aligned_eval {
-                h.u8(p.fine_grained_step);
-            }
-            if p.use_adaptive_quant {
-                h.f32(p.k_ac_quant);
-            }
-
-            // Non-EffortProfile byte dims.
-            h.u8(match v.encoder_mode {
-                EncoderMode::Reference => 0,
-                EncoderMode::Experimental => 1,
-            });
-            match &v.strategy {
-                EncoderStrategy::Libjxl => h.u8(0),
-                EncoderStrategy::LeanFaster => h.u8(1),
-                EncoderStrategy::Zenjxl => h.u8(2),
-                EncoderStrategy::Aggressive => h.u8(3),
-                EncoderStrategy::Custom(c) => {
-                    h.u8(4);
-                    h.write(format!("{c:?}").as_bytes());
-                }
-            }
-            h.u8(v.epf_level as u8);
-            h.u8(match v.progressive {
-                ProgressiveMode::Single => 0,
-                ProgressiveMode::QuantizedAcFullAc => 1,
-                ProgressiveMode::DcVlfLfAc => 2,
-            });
-            h.u8(u8::from(v.noise));
-            h.u8(v.faster_decoding);
-            // Alpha extra-channel coding: not in EffortProfile, byte-
-            // affecting on alpha input (measured 2026-08-28), hashed as
-            // spelled (see `hash_alpha`).
-            hash_alpha(&mut h, v.alpha);
-            h.u8(u8::from(v.keep_invisible));
+        SweepVariant::Lossy(variant) => {
+            let config = variant.build();
+            let mut hash =
+                ResolvedState::VarDct(&config, variant.keep_invisible).fingerprint(None, None);
+            hash_lossy_overrides(&mut hash, &variant.internal.params);
+            let digest = hash.finish();
+            (digest, digest)
         }
-        SweepVariant::Lossless(v) => {
-            h.u8(2);
-            let p = v.build().resolved_profile();
-
-            // Always byte-relevant (modular).
-            h.u8(u8::from(p.use_ans));
-            h.u8(u8::from(p.patches));
-            h.u8(u8::from(p.tree_learning));
-            h.u8(u8::from(p.lz77));
-            // Debug-hash fields whose concrete resolved type varies, so this
-            // compiles regardless of the exact numeric width / Option-ness.
-            h.write(format!("{:?}", p.lz77_method).as_bytes());
-            h.write(
-                format!(
-                    "{:?}",
-                    (p.nb_rcts_to_try, &p.forced_rct, p.wp_num_param_sets)
-                )
-                .as_bytes(),
-            );
-
-            // Tree-learning detail: byte-relevant only when tree learning runs.
-            if p.tree_learning {
-                h.write(
-                    format!(
-                        "{:?}",
-                        (
-                            p.tree_max_buckets,
-                            p.tree_num_properties,
-                            p.tree_threshold_base,
-                            p.tree_learn_seeds,
-                            p.tree_sample_fraction,
-                            p.tree_max_samples_fixed,
-                            p.lloyd_max_buckets,
-                            p.use_streaming_dedup,
-                            p.gather_dedup,
-                        )
-                    )
-                    .as_bytes(),
-                );
-            }
-
-            // LosslessConfig-level dims NOT in EffortProfile. `predictor = None`
-            // (auto) resolves content-dependently, so hash the OVERRIDE spelling
-            // (conservative — never merge an auto cell across efforts).
-            h.opt_u8(v.predictor);
-            h.opt_u8(v.group_size_shift);
-            h.u8(v.faster_decoding);
-            // NOT byte-inert (measured 2026-07-02: 5.5x size swing on a
-            // fine-grid synthetic) — must be hashed or the compute-dedup
-            // would wrongly treat a palette-off cell as byte-identical to
-            // its palette-on counterpart and skip encoding it.
-            h.opt_i64(v.palette_colors);
-            // −92..−94 % bytes on alpha-class input (2026-08-28) — hashed.
-            h.u8(u8::from(v.zero_invisible));
+        SweepVariant::Lossless(variant) => {
+            let config = variant.build();
+            let mut hash =
+                ResolvedState::Modular(&config, !variant.zero_invisible).fingerprint(None, None);
+            let p = &variant.internal.params;
+            hash_lossless_overrides(&mut hash, p);
+            let compute = hash.finish();
+            // Keep explicit scheduling choices distinct as sweep cells.
+            // These fields share the same encode computation.
+            hash_override(&mut hash, 13, p.gather_dedup_phase3);
+            hash_override(&mut hash, 14, p.tree_parallel_max_depth);
+            hash_override(&mut hash, 15, p.tree_parallel_floor);
+            hash_override(&mut hash, 16, p.tree_parallel_root_threshold);
+            hash_override(&mut hash, 17, p.tree_parallel_small_image_fallback);
+            (hash.finish(), compute)
         }
     }
-    h.0
+}
+
+// Field tags let absent overrides take no space. An all-None bundle leaves
+// the base digest identical to the non-expert adapter.
+fn hash_override<T: Hash>(hash: &mut Fingerprint, field: u8, value: Option<T>) {
+    if let Some(value) = value {
+        hash.write_u8(field);
+        value.hash(hash);
+    }
+}
+
+fn hash_lossy_overrides(hash: &mut Fingerprint, p: &LossyInternalParams) {
+    hash_override(hash, 1, p.try_dct16);
+    hash_override(hash, 2, p.try_dct32);
+    hash_override(hash, 3, p.try_dct64);
+    hash_override(hash, 4, p.try_dct4x8_afv);
+    hash_override(hash, 5, p.fine_grained_step);
+    hash_override(hash, 6, p.k_info_loss_mul_base.map(float_bits));
+    hash_override(
+        hash,
+        7,
+        p.entropy_mul_table.as_ref().map(|t| {
+            [
+                t.dct8, t.dct4x4, t.dct4x8, t.identity, t.dct2x2, t.afv, t.dct16x8, t.dct16x16,
+                t.dct16x32, t.dct32x32, t.dct64x32, t.dct64x64,
+            ]
+            .map(float_bits)
+        }),
+    );
+    hash_override(hash, 8, p.cfl_two_pass);
+    hash_override(hash, 9, p.cfl_keep_best);
+    hash_override(hash, 10, p.chromacity_adjustment);
+    hash_override(hash, 11, p.patch_ref_tree_learning);
+    hash_override(hash, 12, p.non_aligned_eval);
+    hash_override(hash, 13, p.enhanced_clustering_vardct);
+    hash_override(
+        hash,
+        14,
+        p.ans_histogram_strategy_vardct
+            .map(|strategy| strategy as u8),
+    );
+    hash_override(hash, 15, p.k_ac_quant.map(float_bits));
+    hash_override(hash, 16, p.lossy_search_seeds);
+}
+
+fn hash_lossless_overrides(hash: &mut Fingerprint, p: &LosslessInternalParams) {
+    hash_override(hash, 1, p.nb_rcts_to_try);
+    hash_override(hash, 2, p.forced_rct.map(|rct| rct.0));
+    hash_override(hash, 3, p.wp_num_param_sets);
+    hash_override(hash, 4, p.forced_wp_mode);
+    hash_override(hash, 5, p.tree_max_buckets);
+    hash_override(hash, 6, p.tree_num_properties);
+    hash_override(hash, 7, p.tree_threshold_base.map(float_bits));
+    hash_override(hash, 8, p.tree_sample_fraction.map(float_bits));
+    hash_override(hash, 9, p.tree_max_samples_fixed);
+    hash_override(hash, 10, p.use_streaming_dedup);
+    hash_override(hash, 11, p.gather_dedup);
+    hash_override(hash, 12, p.tree_learn_seeds);
+    hash_override(hash, 18, p.lloyd_max_buckets);
 }
 
 #[cfg(test)]
@@ -2990,10 +2695,8 @@ mod tests {
     }
 
     #[test]
-    fn gather_dedup_phase3_is_excluded_from_fingerprint() {
-        // Upstream documents phase3 as byte-neutral (table implementation
-        // only); the harness proves it with encode pairs. Equal
-        // fingerprints assert the exclusion.
+    fn gather_dedup_phase3_changes_identity_but_shares_compute() {
+        // The harness verifies byte equality with both table implementations.
         let mut a = LosslessVariant {
             effort: 7,
             encoder_mode: EncoderMode::Reference,
@@ -3008,9 +2711,13 @@ mod tests {
         a.internal.params.gather_dedup = Some(true);
         b.internal.params.gather_dedup = Some(true);
         b.internal.params.gather_dedup_phase3 = Some(true);
-        assert_eq!(
+        assert_ne!(
             fingerprint(&SweepVariant::Lossless(a.clone())),
-            fingerprint(&SweepVariant::Lossless(b))
+            fingerprint(&SweepVariant::Lossless(b.clone()))
+        );
+        assert_eq!(
+            encode_fingerprint(&SweepVariant::Lossless(a.clone())),
+            encode_fingerprint(&SweepVariant::Lossless(b))
         );
         // Negative control: gather_dedup itself IS hashed (bytes differ
         // from the sort-only path per upstream docs).
@@ -3019,6 +2726,59 @@ mod tests {
         assert_ne!(
             fingerprint(&SweepVariant::Lossless(a)),
             fingerprint(&SweepVariant::Lossless(c))
+        );
+    }
+
+    #[test]
+    fn every_internal_override_changes_sweep_identity() {
+        macro_rules! check {
+            ($id:literal, $mode:ident; $($field:ident = $value:expr),+ $(,)?) => {
+                let base = variant_from_cell_id($id).unwrap();
+                $(
+                    let mut variant = base.clone();
+                    let SweepVariant::$mode(v) = &mut variant else { unreachable!() };
+                    v.internal.params.$field = Some($value);
+                    assert_ne!(fingerprint(&variant), fingerprint(&base), stringify!($field));
+                )+
+            };
+        }
+        check!("vd-e7_zen_def_d1", Lossy;
+            try_dct16 = false,
+            try_dct32 = false,
+            try_dct64 = false,
+            try_dct4x8_afv = false,
+            fine_grained_step = 1,
+            k_info_loss_mul_base = 1.2,
+            entropy_mul_table = EntropyMulTable::reference(),
+            cfl_two_pass = false,
+            cfl_keep_best = false,
+            chromacity_adjustment = false,
+            patch_ref_tree_learning = true,
+            non_aligned_eval = false,
+            enhanced_clustering_vardct = true,
+            ans_histogram_strategy_vardct = ANSHistogramStrategy::Fast,
+            k_ac_quant = 0.765,
+            lossy_search_seeds = 2,
+        );
+        check!("mod-e7_def", Lossless;
+            nb_rcts_to_try = 7,
+            forced_rct = RctType(1),
+            wp_num_param_sets = 0,
+            forced_wp_mode = 1,
+            tree_max_buckets = 256,
+            tree_num_properties = 16,
+            tree_threshold_base = 30.0,
+            tree_sample_fraction = 0.25,
+            tree_max_samples_fixed = 8192,
+            use_streaming_dedup = true,
+            gather_dedup = true,
+            tree_learn_seeds = 2,
+            lloyd_max_buckets = true,
+            gather_dedup_phase3 = true,
+            tree_parallel_max_depth = 2,
+            tree_parallel_floor = 8192,
+            tree_parallel_root_threshold = 4096,
+            tree_parallel_small_image_fallback = false,
         );
     }
 

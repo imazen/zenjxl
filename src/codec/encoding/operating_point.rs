@@ -1,8 +1,9 @@
 //! Checked requests and the native settings used by all encode entry points.
 
-use super::{JxlEncMode, JxlEncoderConfig};
+use super::{JxlEncMode, JxlEncoderConfig, default_pixel_color, strip_diffuse_white};
+use crate::resolved_state::{ResolvedState, float_bits, gaborish};
 use alloc::{borrow::Cow, vec::Vec};
-use core::hash::{Hash, Hasher};
+use core::hash::Hasher;
 use jxl_encoder::{ProgressiveMode, calibrated_jxl_quality, quality_to_distance};
 use zencodec::ImageFormat;
 use zencodec::encode::{
@@ -167,10 +168,6 @@ impl CustomCodecParams for JxlCustomParams {
     fn dyn_eq(&self, other: &dyn CustomCodecParams) -> bool {
         custom_params_eq(self, other)
     }
-}
-
-fn float_bits(value: f32) -> u32 {
-    if value == 0.0 { 0 } else { value.to_bits() }
 }
 
 fn max_effort(lossless: bool) -> i32 {
@@ -581,41 +578,47 @@ impl JxlEncoderConfig {
         let mut custom = JxlCustomParams::new()
             .with_lossless(self.lossless)
             .with_faster_decoding(self.faster_decoding);
-        let fidelity = match mode.as_ref() {
-            JxlEncMode::Lossless(_) => Fidelity::Lossless,
+        let (fidelity, state) = match mode.as_ref() {
+            JxlEncMode::Lossless(config) => {
+                (Fidelity::Lossless, ResolvedState::Modular(config, true))
+            }
             JxlEncMode::Lossy(config) => {
                 custom = custom
                     .with_distance(config.distance())
                     .with_noise(config.noise())
                     .with_progressive(config.progressive())
                     .with_epf_level(config.epf_level());
-                // VarDCT disables the filter at low distance and at tier 4.
-                if config.distance() > 0.5 && self.faster_decoding < 4 {
-                    custom = custom.with_gaborish(config.gaborish());
+                if let Some(enabled) = gaborish(config) {
+                    custom = custom.with_gaborish(enabled);
                 }
-                Fidelity::butteraugli(config.distance())
+                (
+                    Fidelity::butteraugli(config.distance()),
+                    ResolvedState::VarDct(config, false),
+                )
             }
         };
         let effort = i32::from(mode.native_effort());
         custom = custom.with_effort(effort);
-        let mut hash = Fingerprint(0xcbf29ce484222325);
-        (
-            custom.lossless,
-            custom.distance_bits,
-            custom.effort,
-            custom.faster_decoding,
-            custom.noise,
-            custom.progressive.map(|p| p as u8),
-            custom.epf_level,
-            custom.gaborish,
-            self.lossy_config()
-                .and_then(|c| c.alpha_distance())
-                .map(float_bits),
-            self.gain_map().map(|gm| gm.jhgm_payload.as_slice()),
-        )
-            .hash(&mut hash);
+        let format = image.pixel_format();
+        let mut color = format
+            .color()
+            .clone()
+            .with_alpha(zenpixels::AlphaMode::None);
+        strip_diffuse_white(&mut color);
+        let gray = matches!(
+            format.layout().order(),
+            zenpixels::ChannelOrder::Gray | zenpixels::ChannelOrder::GrayAlpha
+        );
+        let default_color =
+            default_pixel_color(gray, format.layout().sample() == zenpixels::SampleType::F32);
+        let fingerprint = state
+            .fingerprint(
+                (color != default_color).then_some(&color),
+                self.gain_map().map(|gm| gm.jhgm_payload.as_slice()),
+            )
+            .finish();
         let mut point = OperatingPoint::new(tier)
-            .with_resolved_fingerprint(hash.finish())
+            .with_resolved_fingerprint(fingerprint)
             .with_effective_fidelity(fidelity)
             .with_effective_effort(Effort::CodecSpecific(effort))
             .with_effective_native_effort(effort)
@@ -697,21 +700,6 @@ fn distance_for_fidelity(fidelity: Fidelity) -> Option<f32> {
             Some(quality_to_distance(calibrated_jxl_quality(quality)))
         }
         _ => None,
-    }
-}
-
-struct Fingerprint(u64);
-
-impl Hasher for Fingerprint {
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
     }
 }
 

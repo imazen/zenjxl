@@ -46,6 +46,8 @@ pub mod jpeg_lossy;
 /// happens.
 #[cfg(all(feature = "encode", feature = "__expert"))]
 pub mod lossless_verify;
+#[cfg(all(feature = "encode", any(feature = "zencodec", feature = "__expert")))]
+mod resolved_state;
 mod validate;
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;

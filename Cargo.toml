@@ -137,7 +137,7 @@ reconstruct-hdr = ["zencodec", "decode", "dep:ultrahdr-core"]
 # Empirical validation of the curated sweep axes + fingerprint contract
 # (see docs/VARIANT_GENERATION.md). Run:
 #   GIT_COMMIT=$(git rev-parse --short HEAD) cargo run --release \
-#     --example sweep_validate --features __expert -- \
+#     --example sweep_validate --features __expert,zencodec -- \
 #     --out benchmarks/sweep_validate_$(date +%F).tsv
 [[example]]
 name = "sweep_validate"

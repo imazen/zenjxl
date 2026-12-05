@@ -1098,6 +1098,29 @@ mod encoding {
         }
     }
 
+    fn default_pixel_color(gray: bool, floating_point: bool) -> ColorSpace {
+        let color = if gray {
+            ColorSpace::GRAY_SRGB
+        } else {
+            ColorSpace::SRGB
+        };
+        color.with_transfer(if floating_point {
+            Transfer::Linear
+        } else {
+            Transfer::Srgb
+        })
+    }
+
+    fn strip_diffuse_white(color: &mut ColorSpace) {
+        if let ColorSpace::Rgb { diffuse_white, .. }
+        | ColorSpace::RgbCustom { diffuse_white, .. }
+        | ColorSpace::Gray { diffuse_white, .. } = color
+        {
+            // The luminance envelope belongs to HDR metadata.
+            *diffuse_white = None;
+        }
+    }
+
     enum JxlColorCarrier<'a> {
         Default,
         Native(jxl_encoder::ColorEncoding),
@@ -1153,17 +1176,7 @@ mod encoding {
             let mut source = SourceColor::default().with_channel_count(channel_count);
             let metadata_icc = self.metadata.as_ref().and_then(|m| m.icc_profile.as_ref());
             let metadata_cicp = self.metadata.as_ref().and_then(|m| m.cicp);
-            let default_transfer = if layout.is_f32() {
-                Transfer::Linear
-            } else {
-                Transfer::Srgb
-            };
-            let fallback = if gray {
-                ColorSpace::GRAY_SRGB
-            } else {
-                ColorSpace::SRGB
-            };
-            let fallback = fallback.with_transfer(default_transfer);
+            let fallback = default_pixel_color(gray, layout.is_f32());
             let mut color = self.pixels_color.clone().unwrap_or(fallback.clone());
             if let Some(icc) = metadata_icc {
                 source = source.with_icc_profile(icc.clone());
@@ -1197,14 +1210,7 @@ mod encoding {
             } else if let ColorSpace::Icc { profile, .. } = &color {
                 source = source.with_icc_profile(profile.clone());
             }
-            if let ColorSpace::Rgb { diffuse_white, .. }
-            | ColorSpace::RgbCustom { diffuse_white, .. }
-            | ColorSpace::Gray { diffuse_white, .. } = &mut color
-            {
-                // The luminance envelope belongs to the HDR metadata, not to the
-                // CICP tuple used by the codestream color encoding.
-                *diffuse_white = None;
-            }
+            strip_diffuse_white(&mut color);
             if source.cicp.is_none() {
                 source.cicp = color.to_cicp_lossy();
             }
