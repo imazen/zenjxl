@@ -4,7 +4,7 @@
 
 ### QUEUED BREAKING CHANGES
 
-- The zenpixels 0.5 cohort replaces `PixelBuffer`, `PixelSlice` and
+- The zenpixels 0.6 cohort replaces `PixelBuffer`, `PixelSlice` and
   `PixelDescriptor` with `PixelBuf`, `PixelView` and `PixelFormat`.
   Whole-image and animation decode adopt native-aligned output storage
   directly. The output format describes the decoder's active color profile.

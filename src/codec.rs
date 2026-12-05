@@ -2059,7 +2059,7 @@ mod decoding {
                 )));
             }
         };
-        // `DualLayerHdrView` requires numeric `ColorSpace::Untagged` on the gain-map layer.
+        // Gain-map groups require numeric `ColorSpace::Untagged` on the map layer.
         let gm_pixels = gm_pixels
             .relabel_color(zenpixels::ColorSpace::Untagged {
                 total_channels: channels,
@@ -2067,12 +2067,14 @@ mod decoding {
             })
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
 
-        let dual = zenpixels::DualLayerHdrView::new(
-            base.as_view(),
-            gm_pixels.as_view(),
+        let dual = zenpixels::ImageView::with_gain_map(
+            base.as_view()
+                .with_orientation(zenpixels::Orientation::Identity),
+            gm_pixels
+                .as_view()
+                .with_orientation(zenpixels::Orientation::Identity),
             params,
             None,
-            zenpixels::Orientation::Identity,
         )
         .map_err(|e| {
             whereat::at!(JxlError::InvalidInput(alloc::format!(

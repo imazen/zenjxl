@@ -17,8 +17,8 @@ To read decoded pixels back out as packed RGBA8 bytes (see the Decode example),
 also add the pixel crates and — for cancellation — `almost-enough`:
 
 ```toml
-zenpixels = "0.5"               # PixelBuf and PixelFormat
-zenpixels-convert = "0.5"       # PixelConvertExt::convert_to_with_peak
+zenpixels = "0.6"               # PixelBuf and PixelFormat
+zenpixels-convert = "0.6"       # PixelConvertExt::convert_to_with_peak
 almost-enough = "0.4.4"        # a ready-made cancellation token (optional)
 ```
 
