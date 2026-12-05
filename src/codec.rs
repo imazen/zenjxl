@@ -2417,7 +2417,7 @@ mod decoding {
         /// metadata, ready for downstream decode.
         ///
         /// Defaults to `false` — gain map data is skipped even when present.
-        /// [`GainMapPresence`](zencodec::GainMapPresence) on [`ImageInfo`] is
+        /// [`GainMapPresence`](zencodec::gainmap::GainMapPresence) on [`ImageInfo`] is
         /// always populated regardless of this flag.
         pub fn with_extract_gain_map(mut self, extract: bool) -> Self {
             self.extract_gain_map = extract;
