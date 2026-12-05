@@ -4,7 +4,7 @@ Thin Rust wrapper around `jxl-encoder` (pure-Rust JPEG XL encoder) and `zenjxl-d
 
 ## Known Bugs
 
-- Pixel 0.6 integration: the frozen jxl-encoder `3bb03416` still uses pixel/converter 0.5 and passes that metadata into the root's pixel 0.6 zenmeta serializer (`hdr/from_sdr.rs:516`). The `jpeg-lossy` → `jpeg-reencoding` → `hdr-gainmap` feature chain makes all-feature compilation require a compatible reviewed encoder revision; do not bridge via floats or remove features. The wrapper gain-map carrier now uses the borrowed ImageView API with explicit stored-coordinate identity on both views.
+- Pixel 0.6 integration: the frozen jxl-encoder `3bb03416` still uses pixel/converter 0.5 and passes that metadata into the root's pixel 0.6 zenmeta serializer (`hdr/from_sdr.rs:516`). The `jpeg-lossy` → `jpeg-reencoding` → `hdr-gainmap` feature chain makes all-feature compilation require a compatible reviewed encoder revision. The default zencodec encode adapter also exposes the old encoder Orientation identity at `src/codec.rs:918`; decode/collection checks remain independently usable. Do not bridge via floats or remove features. The wrapper gain-map carrier now uses the borrowed ImageView API with explicit stored-coordinate identity on both views.
 
 - The integration graph pins the paired pixel, codec, HDR and JPEG sources.
   External roots need the same patches until publication. Use
