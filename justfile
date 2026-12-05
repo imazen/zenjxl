@@ -52,12 +52,12 @@ collection-api output:
     cargo public-api --manifest-path validation/collections/Cargo.toml -p zenjxl -sss --color never | rg 'zenjxl::collection' > "{{output}}"
 
 # Refresh our root build export without reading live sibling worktrees.
-# Caller prepares immutable dependency checkouts at the manifest's paths.
+# The manifest pins the immutable dependency sources.
 integration-validation-sync destination:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p "{{destination}}"
-    rsync -a --exclude .git --exclude .jj --exclude .workongoing --exclude target --exclude .zencodec --exclude Cargo.lock ./ "{{destination}}/"
+    rsync -a --exclude .git --exclude .jj --exclude .workongoing --exclude target --exclude Cargo.lock ./ "{{destination}}/"
 
 integration-validation:
     just integration-check
@@ -104,7 +104,7 @@ api-doc-check:
 sweep-validate:
     CODEC_CORPUS_DIR="${CODEC_CORPUS_DIR:-$HOME/work/codec-eval/codec-corpus}" \
     GIT_COMMIT="$(git rev-parse --short HEAD)" \
-    cargo run --release --example sweep_validate --features __expert -- \
+    cargo run --release --example sweep_validate --features __expert,zencodec -- \
         --out "benchmarks/sweep_validate_jxl_$(date +%F).tsv"
 
 # Test feature permutations (requires local path deps for encode/decode)

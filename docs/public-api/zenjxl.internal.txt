@@ -12,10 +12,10 @@
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        19
 #   free functions                             10
-#   inherent methods                           77
+#   inherent methods                           78
 #   struct fields                              74
 #   enum variants                              17
-#   re-exports                                 12
+#   re-exports                                 11
 #   trait roster entries (type × trait)        51
 #   auto-trait-complete types                  19
 #
@@ -35,6 +35,7 @@ pub enum sweep::SweepVariant
 pub fn DistanceSource::clone(&self) -> Self
 pub fn DistanceSource::eq(&self, &Self) -> bool
 pub fn DistanceSource::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn JxlCustomParams::assert_fields_are_eq(&self)
 pub fn JxlEncodePlan::clone(&self) -> Self
 pub fn JxlEncodePlan::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn JxlEncoderConfig::resolve_plan(&self) -> JxlEncodePlan
@@ -141,7 +142,6 @@ pub use EntropyMulTable
 pub use JxlValidationError
 pub use LosslessInternalParams
 pub use LossyInternalParams
-pub use ProgressiveMode
 pub use RctType
 pub use append_gain_map_box
 pub use is_bare_codestream

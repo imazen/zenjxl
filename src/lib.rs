@@ -15,7 +15,7 @@ extern crate alloc;
 
 whereat::define_at_crate_info!();
 
-// Allocation helpers honoring `zencodec::AllocPreference` per call site —
+// Allocation helpers honoring `zencodec::resources::AllocPreference` per call site —
 // used only by the decode path (the untrusted output buffers).
 #[cfg(feature = "decode")]
 mod alloc_util;
@@ -27,6 +27,8 @@ pub mod collection;
 #[cfg(feature = "decode")]
 mod decode;
 mod error;
+#[cfg(any(feature = "decode", all(feature = "encode", feature = "zencodec")))]
+mod hdr;
 #[cfg(feature = "inventory")]
 mod inventory;
 #[cfg(feature = "jpeg-lossy")]
@@ -44,6 +46,8 @@ pub mod jpeg_lossy;
 /// happens.
 #[cfg(all(feature = "encode", feature = "__expert"))]
 pub mod lossless_verify;
+#[cfg(all(feature = "encode", any(feature = "zencodec", feature = "__expert")))]
+mod resolved_state;
 mod validate;
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;
@@ -82,7 +86,8 @@ pub use jxl_encoder::convenience::{
 // zencodec trait types
 #[cfg(all(feature = "zencodec", feature = "encode"))]
 pub use codec::{
-    GainMapData, JxlAnimationFrameEncoder, JxlEncodeJob, JxlEncoder, JxlEncoderConfig,
+    GainMapData, JxlAnimationFrameEncoder, JxlCustomParams, JxlEncodeJob, JxlEncoder,
+    JxlEncoderConfig, JxlRowEncoder,
 };
 
 // Resolved-plan introspection (JxlEncoderConfig::resolve_plan). Same
@@ -95,7 +100,7 @@ pub use codec::{JxlAnimationFrameDecoder, JxlDecodeJob, JxlDecoder, JxlDecoderCo
 
 // Re-export encoder config types for callers.
 #[cfg(feature = "encode")]
-pub use jxl_encoder::{LosslessConfig, LossyConfig, PixelLayout};
+pub use jxl_encoder::{LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode};
 
 // Re-export container utilities and quality mapping. jxl-encoder 0.4.0 (#76)
 // privatized its `container` module; these three survive as crate-root
@@ -140,18 +145,16 @@ pub use jxl_encoder::{EncoderMode, EntropyMulTable, LosslessInternalParams, Loss
 
 #[cfg(all(feature = "encode", feature = "__expert"))]
 pub use jxl_encoder::ANSHistogramStrategy;
+#[cfg(all(feature = "encode", feature = "__expert"))]
+pub use jxl_encoder::RctType;
 /// Additional `__expert` re-exports used by [`sweep`]'s public axis
-/// types: the W44-128 improvements bundle ([`EncoderStrategy`]), the
-/// progressive-rendering selector ([`ProgressiveMode`]), the RCT
-/// selector for `LosslessInternalParams::forced_rct` ([`RctType`]), and
+/// types: the improvements bundle ([`EncoderStrategy`]), the RCT selector for `LosslessInternalParams::forced_rct` ([`RctType`]), and
 /// the ANS histogram-normalization strategy for
 /// `LossyInternalParams::ans_histogram_strategy_vardct`
 /// ([`ANSHistogramStrategy`]). Same stability caveat as everything
 /// behind `__expert`: no semver guarantees.
 #[cfg(all(feature = "encode", feature = "__expert"))]
 pub use jxl_encoder::api::EncoderStrategy;
-#[cfg(all(feature = "encode", feature = "__expert"))]
-pub use jxl_encoder::{ProgressiveMode, RctType};
 
 /// Re-export of [`jxl_encoder::ValidationError`] under an aliased name so it
 /// sits as a sibling of zenjxl's own [`ValidationError`] without shadowing it.
