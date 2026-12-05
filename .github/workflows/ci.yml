@@ -5,7 +5,7 @@ on:
   push:
     branches: [main, review/zenmeta-integration]
   pull_request:
-    branches: [main]
+    branches: [main, feat/drop-ultrahdr-patch]
 
 concurrency:
   # `github.head_ref` is set ONLY on pull_request events. On a push it is
