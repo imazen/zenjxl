@@ -72,7 +72,7 @@ fn plan<'a>(req: &ScrubRequest<'a>) -> Result<Plan<'a>, Error> {
                     .try_into()
                     .unwrap(),
             ))
-            .map_err(|_| Error::Limit(zencodec::LimitKind::OutputSize))?,
+            .map_err(|_| Error::Limit(zencodec::errors::LimitKind::OutputSize))?,
             n => n as usize,
         };
         if len < header {
@@ -220,6 +220,9 @@ fn plan<'a>(req: &ScrubRequest<'a>) -> Result<Plan<'a>, Error> {
                     _ => out.remove(req, range, "compressed private JXL box")?,
                 }
             }
+            b"hCdR" if matches!(data.len(), 4 | 24 | 28) => {
+                out.keep(req, range, "JXL HDR content description")?;
+            }
             b"jhgm" => {
                 if gainmap {
                     return Err(Error::Malformed("duplicate JXL gain map"));
@@ -263,7 +266,7 @@ fn remove_reconstruction<'a>(
     )
 }
 fn filter_exif(req: &ScrubRequest<'_>, data: &[u8]) -> Result<Vec<u8>, Error> {
-    req.packet(data.len())?;
+    req.check_metadata_budget(data.len())?;
     let start = 4usize
         .checked_add(be32(data)? as usize)
         .filter(|&n| n <= data.len())
@@ -277,15 +280,18 @@ fn validate_gain_map(req: &ScrubRequest<'_>, data: &[u8]) -> Result<(), Error> {
         return Err(Error::Malformed("JXL gain-map version/header"));
     }
     let n = u16::from_be_bytes([data[1], data[2]]) as usize;
-    req.packet(n)?;
+    req.check_metadata_budget(n)?;
     let metadata = data
         .get(3..3 + n)
         .ok_or(Error::Malformed("JXL gain-map parameters"))?;
     let params =
-        zencodec::gainmap::parse_iso21496_fmt(metadata, zencodec::gainmap::Iso21496Format::JxlJhgm)
+        zenmeta::gainmap::parse_iso21496_fmt(metadata, zenmeta::gainmap::Iso21496Format::JxlJhgm)
             .map_err(|_| Error::Malformed("JXL ISO gain-map parameters"))?;
     params
         .validate()
+        .map_err(|_| Error::Malformed("JXL gain-map values"))?;
+    params
+        .to_metadata()
         .map_err(|_| Error::Malformed("JXL gain-map values"))?;
     let mut p = 3 + n;
     let color_size = *data
@@ -296,7 +302,7 @@ fn validate_gain_map(req: &ScrubRequest<'_>, data: &[u8]) -> Result<(), Error> {
         data.get(p..)
             .ok_or(Error::Malformed("JXL alternate ICC size"))?,
     )? as usize;
-    req.packet(icc)?;
+    req.check_metadata_budget(icc)?;
     p = p
         .checked_add(4)
         .and_then(|v| v.checked_add(icc))
@@ -311,7 +317,7 @@ fn box_bytes(kind: &[u8; 4], data: &[u8]) -> Result<Vec<u8>, Error> {
         .len()
         .checked_add(8)
         .and_then(|n| u32::try_from(n).ok())
-        .ok_or(Error::Limit(zencodec::LimitKind::MetadataSize))?;
+        .ok_or(Error::Limit(zencodec::errors::LimitKind::MetadataSize))?;
     let mut out = Vec::new();
     out.try_reserve_exact(size as usize)
         .map_err(|_| Error::Allocation)?;

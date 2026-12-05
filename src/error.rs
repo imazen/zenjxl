@@ -1,6 +1,6 @@
 //! JXL error types with location tracking via [`whereat::At`].
 
-use zencodec::{
+use zencodec::errors::{
     CategorizedError, CodecIoKind, ErrorCategory, ImageError, InvalidKind, LimitKind, RequestError,
     ResourceError, UnsupportedOperation,
 };
@@ -8,12 +8,12 @@ use zencodec::{
 // `ErrorClass::Unsupported` and the `ProgressiveRejected` policy rejection) —
 // gate the imports too so a `decode`-less build doesn't warn on unused.
 #[cfg(feature = "decode")]
-use zencodec::{PolicyKind, UnsupportedImageKind};
+use zencodec::errors::{PolicyKind, UnsupportedImageKind};
 // `InternalKind` is only constructed inside the `Decode`/`Encode` foreign-error
 // introspection arms — gate it the same way (a `zencodec`-only build with
 // neither `decode` nor `encode` never constructs it).
 #[cfg(any(feature = "decode", feature = "encode"))]
-use zencodec::InternalKind;
+use zencodec::errors::InternalKind;
 
 /// Errors from JXL encode/decode operations.
 #[derive(Debug, thiserror::Error)]

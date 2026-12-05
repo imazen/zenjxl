@@ -62,11 +62,9 @@ pub(crate) enum GainMapMode {
     Off,
     /// `extract_gain_map`: the bundle is attached to the output.
     Surface,
-    /// `Components`: the gain-map codestream is decoded; a failure fails the decode.
+    /// Component decoding and HDR reconstruction both validate the gain-map
+    /// codestream and ISO 21496-1 metadata.
     Components,
-    /// Native `ReconstructHdr` (feature `reconstruct-hdr`): the ISO 21496-1
-    /// metadata must parse and the gain map is applied to the base.
-    Reconstruct,
 }
 
 /// What the caller's decode job would surface.
@@ -874,26 +872,25 @@ impl Walker<'_> {
         mode: GainMapMode,
         bundle: &jxl::api::GainMapBundle,
     ) -> Option<String> {
-        if matches!(mode, GainMapMode::Components | GainMapMode::Reconstruct) {
-            // `Components` decodes the gain-map codestream: probe its headers.
-            match scan(&bundle.gain_map_codestream, self.cfg.max_memory, self.stop) {
-                Ok(ScanOut { end: Err(why), .. }) => {
-                    return Some(format!("the gain-map codestream does not decode ({why})"));
-                }
-                Err(WalkError::Limit(why)) => {
-                    return Some(format!(
-                        "the gain-map codestream exceeds the limits ({why})"
-                    ));
-                }
-                _ => {}
-            }
+        if mode != GainMapMode::Components {
+            return None;
         }
-        if mode == GainMapMode::Reconstruct
-            && zencodec::gainmap::parse_iso21496_fmt(
-                &bundle.metadata,
-                zencodec::gainmap::Iso21496Format::JxlJhgm,
-            )
-            .is_err()
+        match scan(&bundle.gain_map_codestream, self.cfg.max_memory, self.stop) {
+            Ok(ScanOut { end: Err(why), .. }) => {
+                return Some(format!("the gain-map codestream does not decode ({why})"));
+            }
+            Err(WalkError::Limit(why)) => {
+                return Some(format!(
+                    "the gain-map codestream exceeds the limits ({why})"
+                ));
+            }
+            _ => {}
+        }
+        if zenmeta::gainmap::parse_iso21496_metadata(
+            &bundle.metadata,
+            zenmeta::gainmap::Iso21496Format::JxlJhgm,
+        )
+        .is_err()
         {
             return Some("the ISO 21496-1 metadata does not parse".to_string());
         }

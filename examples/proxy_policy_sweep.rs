@@ -16,6 +16,8 @@
 //! Cell ids use the sweep grammar (`sweep::variant_from_cell_id`), e.g.
 //! `mod-e9_def-pal0`, `mod-e7_lloyd`. Requires `--features __expert`.
 
+mod common;
+
 use std::time::Instant;
 
 use zenjxl::sweep::{BuiltConfig, variant_from_cell_id};
@@ -26,7 +28,7 @@ fn main() {
         eprintln!("usage: proxy_policy_sweep <image.png> <cell,cell,...>");
         std::process::exit(2);
     };
-    let img = match zenjpeg_bench_utils::load_png(std::path::Path::new(&path)) {
+    let img = match common::load_png(std::path::Path::new(&path)) {
         Ok(img) => img,
         Err(e) => {
             eprintln!("FAIL load {path}: {e}");

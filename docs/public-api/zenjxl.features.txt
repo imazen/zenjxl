@@ -10,23 +10,23 @@
 ## summary
 #
 #   pub modules                                 3
-#   pub types (struct/enum/trait/alias)        16
-#   pub consts/statics                          1
+#   pub types (struct/enum/trait/alias)        18
+#   pub consts/statics                          8
 #   free functions                              6
-#   inherent methods                           15
+#   inherent methods                           25
 #   struct fields                              16
 #   enum variants                               8
-#   trait roster entries (type × trait)        36
+#   trait roster entries (type × trait)        43
 #   auto-trait-complete types                  10
-#   auto-trait exceptions                       5
+#   auto-trait exceptions                       7
 #
 # per-module pub lines:
-#   (root)                           26
+#   (root)                           45
 #   collection                       12
 #   jpeg_lossy                       26
 #   metadata                          1
 
-## items (65 lines)
+## items (84 lines)
 
 pub mod collection
 pub struct collection::JxlCollectionConfig
@@ -75,6 +75,24 @@ pub struct GainMapData
 pub GainMapData::jhgm_payload: alloc::vec::Vec<u8>
 pub struct JxlAnimationFrameDecoder
 pub struct JxlAnimationFrameEncoder
+#[non_exhaustive] pub struct JxlCustomParams
+pub fn JxlCustomParams::distance(&self) -> core::option::Option<f32>
+pub const fn JxlCustomParams::effort(&self) -> core::option::Option<i32>
+pub const fn JxlCustomParams::epf_level(&self) -> core::option::Option<i8>
+pub const fn JxlCustomParams::faster_decoding(&self) -> core::option::Option<u8>
+pub const fn JxlCustomParams::gaborish(&self) -> core::option::Option<bool>
+pub const fn JxlCustomParams::lossless(&self) -> core::option::Option<bool>
+pub fn JxlCustomParams::new() -> Self
+pub const fn JxlCustomParams::noise(&self) -> core::option::Option<bool>
+pub const fn JxlCustomParams::progressive(&self) -> core::option::Option<jxl_encoder::api::strategy::ProgressiveMode>
+pub fn JxlCustomParams::with_distance(self, f32) -> Self
+pub fn JxlCustomParams::with_effort(self, i32) -> Self
+pub fn JxlCustomParams::with_epf_level(self, i8) -> Self
+pub fn JxlCustomParams::with_faster_decoding(self, u8) -> Self
+pub fn JxlCustomParams::with_gaborish(self, bool) -> Self
+pub fn JxlCustomParams::with_lossless(self, bool) -> Self
+pub fn JxlCustomParams::with_noise(self, bool) -> Self
+pub fn JxlCustomParams::with_progressive(self, jxl_encoder::api::strategy::ProgressiveMode) -> Self
 pub struct JxlDecodeJob
 pub fn JxlDecodeJob::with_extract_gain_map(self, bool) -> Self
 pub fn JxlDecodeJob::with_gain_map_render(self, zencodec::gainmap::GainMapRender) -> Self
@@ -93,18 +111,21 @@ pub fn JxlEncoderConfig::validate(&self) -> core::result::Result<(), ValidationE
 pub fn JxlEncoderConfig::with_distance(self, f32) -> Self
 pub fn JxlEncoderConfig::with_gain_map(self, alloc::vec::Vec<u8>) -> Self
 pub fn JxlEncoderConfig::with_noise(self, bool) -> Self
+pub struct JxlRowEncoder
 
-## trait impls (14 types)
+## trait impls (16 types)
 
 GainMapData: Clone, Debug
 JxlAnimationFrameDecoder: zencodec::traits::decoder::AnimationFrameDecoder
 JxlAnimationFrameEncoder: zencodec::traits::encoder::AnimationFrameEncoder
+JxlCustomParams: Clone, Debug, Default, Eq, PartialEq, zencodec::operating_point::CustomCodecParams
 JxlDecodeJob: zencodec::traits::decoding::DecodeJob<'a>
 JxlDecoder<'_>: zencodec::traits::decoder::Decode
 JxlDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::DecoderConfig
 JxlEncodeJob: zencodec::traits::encoding::EncodeJob
 JxlEncoder: zencodec::traits::encoder::Encoder
 JxlEncoderConfig: Clone, Debug, Default, zencodec::traits::encoding::EncoderConfig
+JxlRowEncoder: zencodec::traits::encoder::RowEncoder
 collection::JxlCollectionConfig: Clone, Copy, Debug, zencodec::collection::factory::CollectionFactory
 collection::JxlRawLayer: Clone, Debug
 jpeg_lossy::InferredMetric: Clone, Copy, Debug, Eq, PartialEq
@@ -115,7 +136,9 @@ jpeg_lossy::QualityTarget: Clone, Copy, Debug
 
 10 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 JxlAnimationFrameDecoder: !RefUnwindSafe !UnwindSafe
+JxlAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
 JxlDecodeJob: !RefUnwindSafe !UnwindSafe
 JxlDecoder<'a>: !RefUnwindSafe !UnwindSafe
 JxlEncodeJob: !RefUnwindSafe !UnwindSafe
 JxlEncoder: !RefUnwindSafe !UnwindSafe
+JxlRowEncoder: !RefUnwindSafe !UnwindSafe

@@ -72,12 +72,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - name: Check out the shared contract revision
-        uses: actions/checkout@v7
-        with:
-          repository: imazen/zencodec
-          ref: 3f4fd14feb9bdfed041e426aaa569b236a201158
-          path: .zencodec
       - name: Clone zenjxl-decoder (test resources)
         shell: bash
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
@@ -115,12 +109,6 @@ jobs:
       - name: Clone zenjxl-decoder (test resources)
         shell: bash
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
-      - name: Check out the shared contract revision
-        uses: actions/checkout@v7
-        with:
-          repository: imazen/zencodec
-          ref: 3f4fd14feb9bdfed041e426aaa569b236a201158
-          path: .zencodec
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -135,8 +123,8 @@ jobs:
         run: cargo test --no-default-features --features encode
       - name: Test (all features)
         run: cargo test --all-features
-      - name: Shared contracts without inventory
-        run: cargo test --features zencodec,metadata-rewrite --test shared_contracts
+      - name: Shared contracts without inventory or Butteraugli loop
+        run: cargo test --features zencodec,metadata-rewrite --test shared_contracts --test operating_points
 
   i686:
     name: Test (i686 cross)
@@ -148,12 +136,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - name: Check out the shared contract revision
-        uses: actions/checkout@v7
-        with:
-          repository: imazen/zencodec
-          ref: 3f4fd14feb9bdfed041e426aaa569b236a201158
-          path: .zencodec
       - name: Clone zenjxl-decoder (test resources)
         shell: bash
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
@@ -186,12 +168,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - name: Check out the shared contract revision
-        uses: actions/checkout@v7
-        with:
-          repository: imazen/zencodec
-          ref: 3f4fd14feb9bdfed041e426aaa569b236a201158
-          path: .zencodec
       - name: Clone zenjxl-decoder (test resources)
         shell: bash
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
@@ -210,12 +186,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - name: Check out the shared contract revision
-        uses: actions/checkout@v7
-        with:
-          repository: imazen/zencodec
-          ref: 3f4fd14feb9bdfed041e426aaa569b236a201158
-          path: .zencodec
       - name: Clone zenjxl-decoder (test resources)
         shell: bash
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
@@ -259,12 +229,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || '' }}
-      - name: Check out the shared contract revision
-        uses: actions/checkout@v7
-        with:
-          repository: imazen/zencodec
-          ref: 3f4fd14feb9bdfed041e426aaa569b236a201158
-          path: .zencodec
       - name: Clone zenjxl-decoder (test resources)
         shell: bash
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
@@ -286,12 +250,6 @@ jobs:
           ref: ${{ inputs.ref || '' }}
       - name: Clone zenjxl-decoder (test resources)
         run: git clone --depth 1 https://github.com/imazen/zenjxl-decoder ../zenjxl-decoder
-      - name: Check out the shared contract revision
-        uses: actions/checkout@v7
-        with:
-          repository: imazen/zencodec
-          ref: 3f4fd14feb9bdfed041e426aaa569b236a201158
-          path: .zencodec
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2
