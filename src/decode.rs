@@ -2,6 +2,8 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(feature = "zencodec")]
+use core::num::NonZeroU64;
 
 use zenpixels::{
     AlphaMode, ByteStorageMut, ChannelOrder, Cicp, ColorOrigin, ColorSpace, CustomPrimaries, Gamma,
@@ -259,8 +261,35 @@ pub(crate) fn map_err(e: jxl::api::Error) -> JxlError {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct StillAdmission<'a> {
-    pub(crate) level: JxlCodestreamLevel,
+pub(crate) enum CodestreamAdmission {
+    Still(JxlCodestreamLevel),
+    #[cfg(feature = "zencodec")]
+    Animation(Option<NonZeroU64>),
+}
+
+impl CodestreamAdmission {
+    fn level(self) -> JxlCodestreamLevel {
+        match self {
+            Self::Still(level) => level,
+            #[cfg(feature = "zencodec")]
+            Self::Animation(Some(_)) => JxlCodestreamLevel::Level10,
+            #[cfg(feature = "zencodec")]
+            Self::Animation(None) => JxlCodestreamLevel::Level5,
+        }
+    }
+
+    fn is_animation(self) -> bool {
+        match self {
+            Self::Still(_) => false,
+            #[cfg(feature = "zencodec")]
+            Self::Animation(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderAdmission<'a> {
+    pub(crate) mode: CodestreamAdmission,
     pub(crate) limits: Option<&'a ResourceLimits>,
     pub(crate) orientation: OrientationHint,
 }
@@ -277,14 +306,25 @@ pub(crate) fn still_output_orientation(hint: OrientationHint, intrinsic: u8) -> 
     }
 }
 
-impl StillAdmission<'_> {
+impl HeaderAdmission<'_> {
     fn configure(
         self,
         options: &mut JxlDecoderOptions,
         input_len: usize,
     ) -> Result<(), At<JxlError>> {
-        options.limits.max_codestream_level = self.level;
-        if self.level == JxlCodestreamLevel::Level10 {
+        options.limits.max_codestream_level = self.mode.level();
+        #[cfg(feature = "zencodec")]
+        if let CodestreamAdmission::Animation(Some(headers)) = self.mode {
+            let headers = headers.get();
+            options.limits.max_frame_headers = Some(
+                options
+                    .limits
+                    .max_frame_headers
+                    .unwrap_or(headers)
+                    .min(headers),
+            );
+        }
+        if options.limits.max_codestream_level == JxlCodestreamLevel::Level10 {
             let max_pixels = 1 << 28;
             options.limits.max_pixels = Some(
                 options
@@ -293,7 +333,8 @@ impl StillAdmission<'_> {
                     .unwrap_or(max_pixels)
                     .min(max_pixels),
             );
-            options.limits.max_extra_channels = Some(4);
+            options.limits.max_extra_channels =
+                Some(options.limits.max_extra_channels.unwrap_or(4).min(4));
             let max_icc = 1 << 22;
             options.limits.max_icc_size =
                 Some(options.limits.max_icc_size.unwrap_or(max_icc).min(max_icc));
@@ -367,10 +408,10 @@ fn read_native_header(
     }
 }
 
-fn read_header(
+pub(crate) fn read_header(
     input: &mut &[u8],
     make_options: impl Fn() -> JxlDecoderOptions,
-    admission: Option<StillAdmission<'_>>,
+    admission: Option<HeaderAdmission<'_>>,
 ) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
     let mut options = make_options();
     let Some(rule) = admission else {
@@ -378,15 +419,16 @@ fn read_header(
     };
     rule.configure(&mut options, input.len())?;
     let stop = options.stop.clone();
-    let decoder = if rule.level == JxlCodestreamLevel::Level10 {
+    let decoder = if rule.mode.level() == JxlCodestreamLevel::Level10 {
         let original = *input;
         let decoder = read_native_header(input, options)?;
-        if decoder.basic_info().animation.is_some() {
+        if decoder.basic_info().animation.is_some() != rule.mode.is_animation() {
             drop(decoder);
             *input = original;
             let mut strict = make_options();
-            StillAdmission {
-                level: JxlCodestreamLevel::Level5,
+            // Both attempts stop at image-info, before parsing any frame header.
+            HeaderAdmission {
+                mode: CodestreamAdmission::Still(JxlCodestreamLevel::Level5),
                 ..rule
             }
             .configure(&mut strict, input.len())?;
@@ -765,6 +807,22 @@ pub fn probe(data: &[u8]) -> Result<JxlInfo, At<JxlError>> {
     probe_output(data, true, None, None).map(|(info, _)| info)
 }
 
+/// Probe primary-still metadata at the chosen codestream level without decoding pixels.
+///
+/// Retains the header-only resource bounds and orientation behavior of [`probe`].
+/// Animated inputs remain subject to Level 5, even when Level 10 is selected.
+pub fn probe_still_with_level(
+    data: &[u8],
+    level: JxlCodestreamLevel,
+) -> Result<JxlInfo, At<JxlError>> {
+    let admission = HeaderAdmission {
+        mode: CodestreamAdmission::Still(level),
+        limits: None,
+        orientation: OrientationHint::Correct,
+    };
+    probe_output(data, true, Some(admission), None).map(|(info, _)| info)
+}
+
 /// Probe JXL metadata with explicit control over orientation reporting.
 ///
 /// When `adjust_orientation` is `true` (the default [`probe`] behavior) the
@@ -778,7 +836,7 @@ pub fn probe(data: &[u8]) -> Result<JxlInfo, At<JxlError>> {
 pub(crate) fn probe_output(
     data: &[u8],
     adjust_orientation: bool,
-    admission: Option<StillAdmission<'_>>,
+    admission: Option<HeaderAdmission<'_>>,
     stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
 ) -> Result<(JxlInfo, PixelFormat), At<JxlError>> {
     let make_options = || {
@@ -990,7 +1048,7 @@ pub(crate) fn decode_with_still_admission(
     adjust_orientation: bool,
     reject_progressive: bool,
     alloc_pref: zencodec::resources::AllocPreference,
-    admission: Option<StillAdmission<'_>>,
+    admission: Option<HeaderAdmission<'_>>,
 ) -> Result<JxlDecodeOutput, At<JxlError>> {
     let make_options = || {
         let mut options = JxlDecoderOptions::default();
@@ -1390,6 +1448,26 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "zencodec")]
+    #[test]
+    fn level10_animation_intersects_native_header_cap_including_zero() {
+        let rule = HeaderAdmission {
+            mode: CodestreamAdmission::Animation(NonZeroU64::new(7)),
+            limits: None,
+            orientation: OrientationHint::Correct,
+        };
+        for (native, expected) in [(None, 7), (Some(9), 7), (Some(6), 6), (Some(0), 0)] {
+            let mut options = JxlDecoderOptions::default();
+            options.limits.max_frame_headers = native;
+            rule.configure(&mut options, 0).unwrap();
+            assert_eq!(options.limits.max_frame_headers, Some(expected));
+            assert_eq!(
+                options.limits.max_codestream_level,
+                JxlCodestreamLevel::Level10
+            );
+        }
+    }
+
     #[test]
     fn level10_header_checks_keep_level5_canvas_and_preview_axes() {
         use zencodec::errors::LimitKind;
@@ -1397,8 +1475,8 @@ mod tests {
         let mut bytes: &[u8] = include_bytes!("../tests/fixtures/orientation5_transpose.jxl");
         let decoder = read_native_header(&mut bytes, JxlDecoderOptions::default()).unwrap();
         let mut info = decoder.basic_info().clone();
-        let rule = StillAdmission {
-            level: JxlCodestreamLevel::Level10,
+        let rule = HeaderAdmission {
+            mode: CodestreamAdmission::Still(JxlCodestreamLevel::Level10),
             limits: None,
             orientation: OrientationHint::Preserve,
         };

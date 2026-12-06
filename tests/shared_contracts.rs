@@ -194,12 +194,23 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
         .encode(&bytes(&[0, 1, 2, 3, 4, 5]))
         .unwrap();
     let expected_cicp = Cicp::new(9, 16, 0, true);
-    let probe = zenjxl::probe(&input).unwrap();
-    let synthesized_icc = probe.icc_profile.expect("PQ enum exports a derived ICC");
-    assert_eq!(probe.cicp, Some((9, 16, 0, true)));
+    let config = D::new().with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10);
+    let probe = |data: &[u8]| config.clone().job().probe(data).unwrap();
+    let input_info = probe(&input);
+    let input_header = input_info
+        .source_encoding_details()
+        .unwrap()
+        .codec_details::<zenjxl::JxlInfo>()
+        .unwrap();
+    let synthesized_icc = input_header
+        .icc_profile
+        .as_ref()
+        .expect("PQ enum exports a derived ICC");
+    assert_eq!(input_header.cicp, Some((9, 16, 0, true)));
 
     let decode = |data: &[u8], hint| {
-        D::new()
+        config
+            .clone()
             .job()
             .with_orientation(hint)
             .decoder(Cow::Borrowed(data), &[])
@@ -261,7 +272,8 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
         assert_rows(&output, dims, &indexes);
         assert_eq!(output.info().orientation, residual);
         let mut sink = CompletedRows::default();
-        let completed = D::new()
+        let completed = config
+            .clone()
             .job()
             .with_orientation(hint)
             .push_decoder(Cow::Borrowed(&input), &mut sink, &[])
@@ -296,7 +308,12 @@ fn oriented_pq_rows_and_hdr_envelope_survive_reencode() {
             ))
             .encode(output.pixels())
             .unwrap();
-        let header = zenjxl::probe(encoded.data()).unwrap();
+        let info = probe(encoded.data());
+        let header = info
+            .source_encoding_details()
+            .unwrap()
+            .codec_details::<zenjxl::JxlInfo>()
+            .unwrap();
         assert_eq!(header.intensity_target, 4000.0);
         assert_eq!(header.intrinsic_orientation, residual as u8);
         let stored = decode(encoded.data(), OrientationHint::Preserve);

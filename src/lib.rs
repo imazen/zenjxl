@@ -70,7 +70,7 @@ pub use validate::ValidationError;
 #[cfg(feature = "decode")]
 pub use decode::{
     JxlDecodeOutput, JxlExtraChannelInfo, JxlExtraChannelType, JxlInfo, JxlLimits, decode,
-    decode_with_options, decode_with_parallel, probe,
+    decode_with_options, decode_with_parallel, probe, probe_still_with_level,
 };
 #[cfg(feature = "decode")]
 pub use jxl::api::GainMapBundle;
@@ -97,7 +97,7 @@ pub use codec::{DistanceSource, JxlEncodePlan, LosslessPlan, LossyPlan};
 pub use codec::{JxlAnimationFrameDecoder, JxlDecodeJob, JxlDecoder, JxlDecoderConfig};
 
 /// Conformance level chosen by a caller for primary still decoding.
-#[cfg(all(feature = "zencodec", feature = "decode"))]
+#[cfg(feature = "decode")]
 pub use jxl::api::JxlCodestreamLevel;
 
 // Re-export encoder config types for callers.

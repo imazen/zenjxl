@@ -121,6 +121,40 @@ fn components_surfaces_decoded_gain_map() {
     );
 }
 
+#[test]
+fn level10_primary_and_animation_options_leave_auxiliary_codestream_strict() {
+    let hdr = include_bytes!("fixtures/hdr_pq_4000.jxl");
+    assert_eq!(&hdr[45..49], b"jxlc");
+    let codestream = &hdr[49..];
+    assert_eq!(
+        u32::from_be_bytes(hdr[41..45].try_into().unwrap()) as usize,
+        codestream.len() + 8
+    );
+    assert!(zenjxl::is_bare_codestream(codestream));
+    let data = bundle(
+        &encode_codestream(16, 16, 3),
+        codestream.to_vec(),
+        &zenmeta::gainmap::IsoGainMapRecord::default(),
+    );
+    let error = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10)
+        .with_level10_animation(core::num::NonZeroU64::new(2).unwrap())
+        .job()
+        .with_gain_map_render(zencodec::gainmap::GainMapRender::Components)
+        .decoder(data.into(), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert!(matches!(
+        zencodec::find_cause::<zenjxl::JxlError>(&error),
+        Some(zenjxl::JxlError::Decode(jxl::api::Error::LimitExceeded {
+            resource: "modular buffer bits",
+            actual: 32,
+            limit: 16,
+        }))
+    ));
+}
+
 /// Without the `reconstruct-hdr` feature, ReconstructHdr downgrades to
 /// Components: zenjxl surfaces instead of applying, and the base stays
 /// labeled per its own descriptor.
@@ -305,10 +339,12 @@ fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
     let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.base_hdr_headroom = 2.0;
     let data = bundle(base.data(), gray_gain(2, 1, &[9, 239]), &params);
-    let base_only = render(&data, GainMapRender::BaseOnly, OrientationHint::Preserve).unwrap();
+    let config = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10);
+    let render = |mode, hint| render_with_config(&config, &data, mode, hint);
+    let base_only = render(GainMapRender::BaseOnly, OrientationHint::Preserve).unwrap();
     for target in [None, Some(4.0)] {
         let output = render(
-            &data,
             GainMapRender::ReconstructHdr {
                 target_headroom: target,
             },
@@ -342,7 +378,6 @@ fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
         );
     }
     let lower = render(
-        &data,
         GainMapRender::ReconstructHdr {
             target_headroom: Some(2.0),
         },
@@ -480,11 +515,19 @@ fn measured_hdr_envelope_survives_native_encode() {
         ))
         .encode(full.pixels())
         .unwrap();
+    let config = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10);
+    let info = config.clone().job().probe(native.data()).unwrap();
     assert_eq!(
-        zenjxl::probe(native.data()).unwrap().intensity_target,
+        info.source_encoding_details()
+            .unwrap()
+            .codec_details::<zenjxl::JxlInfo>()
+            .unwrap()
+            .intensity_target,
         812.0
     );
-    let back = render(
+    let back = render_with_config(
+        &config,
         native.data(),
         GainMapRender::BaseOnly,
         OrientationHint::Preserve,

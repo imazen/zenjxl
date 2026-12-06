@@ -3,10 +3,11 @@
 
 use std::{
     borrow::Cow,
+    num::NonZeroU64,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
+use zencodec::decode::{AnimationFrameDecoder, Decode, DecodeJob, DecoderConfig};
 use zencodec::encode::{EncodeJob, Encoder, EncoderConfig, Fidelity};
 use zencodec::errors::{ErrorCategory, LimitKind, ResourceError};
 use zencodec::how_far::{Stop, StopOnly, StopReason};
@@ -81,6 +82,37 @@ fn level10_probe_output_and_decode_agree_while_level5_refuses() {
     );
     assert_eq!(&predicted.native_format, decoded.pixels().format());
     assert_eq!(predicted.native_format.layout().sample(), SampleType::F32);
+}
+
+#[test]
+fn animation_opt_in_does_not_widen_still_admission() {
+    let config = JxlDecoderConfig::new().with_level10_animation(NonZeroU64::new(2).unwrap());
+    let data = f32_still();
+    let error = config.clone().job().probe(&data).unwrap_err();
+    let as_animation = config
+        .clone()
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(&data), &[])
+        .err()
+        .unwrap();
+    for error in [error, as_animation] {
+        assert!(matches!(
+            zencodec::find_cause::<JxlError>(&error),
+            Some(JxlError::Decode(jxl::api::Error::LimitExceeded {
+                resource: "bits_per_sample",
+                actual: 32,
+                limit: 16,
+            }))
+        ));
+    }
+
+    let level5 = include_bytes!("fixtures/orientation5_transpose.jxl");
+    let mut decoder = config
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(level5), &[])
+        .unwrap();
+    assert!(decoder.render_next_frame_owned(None).unwrap().is_some());
+    assert!(decoder.render_next_frame_owned(None).unwrap().is_none());
 }
 
 #[test]
