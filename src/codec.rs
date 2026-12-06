@@ -1854,7 +1854,7 @@ mod decoding {
         AnimationFrame, DecodeCapabilities, DecodeOutput, DecodePolicy, OutputInfo,
         OwnedAnimationFrame, SinkError, Unsupported,
     };
-    use zencodec::errors::CategorizedError;
+    use zencodec::errors::{CategorizedError, InvalidKind, RequestError};
     use zencodec::{ImageInfo, Orientation, OrientationHint, ResourceLimits, UnsupportedOperation};
     use zenpixels::{ByteStorageMut, Cicp, PixelBuf};
 
@@ -3210,9 +3210,13 @@ mod decoding {
     /// Decodes all frames eagerly on first call to `render_next_frame()` — the
     /// jxl-rs decoder handles blending/disposal internally, producing
     /// fully composited frames.
-    /// An attempted decode that fails leaves this handle failed. A render pulse
-    /// is checked at decode phase boundaries and, when shareable, inside the
-    /// native decoder alongside the retained job pulse.
+    /// An attempted decode that fails leaves this handle failed. A supplied
+    /// render pulse must share an owned view before eager decoding begins. A
+    /// sharing failure is returned as an invalid parameter with the original
+    /// [`PlanError`](zencodec::how_far::PlanError) as its cause. The caller can
+    /// retry with a shareable pulse. Buffered frames only check the borrowed
+    /// pulse before delivery. Native decoding polls both the owned render
+    /// pulse and the retained job pulse.
     pub struct JxlAnimationFrameDecoder {
         data: Vec<u8>,
         limits: Option<ResourceLimits>,
@@ -3303,14 +3307,24 @@ mod decoding {
                 return Err(failure.to_codec_error());
             }
             self.check_stop(pulse).map_err(zencodec::CodecError::of)?;
-            if self.frames.is_none()
-                && let Err(error) = self.decode_all_frames(pulse)
-            {
-                // Do not restart native header-work accounting on a render retry.
-                let failure = AnimationFailure(Arc::new(error));
-                let error = failure.to_codec_error();
-                self.failure = Some(failure);
-                return Err(error);
+            if self.frames.is_none() {
+                let render = pulse
+                    .map(|control| control.share())
+                    .transpose()
+                    .map_err(|error| {
+                        whereat::at!(zencodec::CodecError::from_parts(
+                            Some("zenjxl"),
+                            RequestError::Invalid(InvalidKind::Parameters).into(),
+                            Box::new(error),
+                        ))
+                    })?;
+                if let Err(error) = self.decode_all_frames(pulse, render) {
+                    // Do not restart native header-work accounting on a render retry.
+                    let failure = AnimationFailure(Arc::new(error));
+                    let error = failure.to_codec_error();
+                    self.failure = Some(failure);
+                    return Err(error);
+                }
             }
             Ok(())
         }
@@ -3319,6 +3333,7 @@ mod decoding {
         fn decode_all_frames(
             &mut self,
             pulse: Option<&dyn zencodec::Pulse>,
+            render: Option<zencodec::SharedPulse>,
         ) -> Result<(), At<JxlError>> {
             // Per-frame output buffers are sized from the (untrusted) header
             // dimensions, so they honor the caller's allocation-fallibility
@@ -3331,7 +3346,6 @@ mod decoding {
                 .map(|l| l.prefer_fallible_allocations)
                 .unwrap_or_default();
 
-            let render = pulse.and_then(|control| control.share().ok());
             let stop = (self.pulse.is_some() || render.is_some()).then(|| {
                 Arc::new(AnimationStop {
                     job: self.pulse.clone(),

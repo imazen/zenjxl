@@ -9,8 +9,8 @@ use jxl::api::{JxlDecoder, JxlDecoderLimits, JxlDecoderOptions, ProcessingResult
 use zencodec::decode::{
     AnimationFrameDecoder, DecodeJob, DecodeRowSink, DecoderConfig, RowStrip, SinkError,
 };
-use zencodec::errors::{ErrorCategory, LimitKind, ResourceError};
-use zencodec::how_far::{Stop, StopOnly, StopReason};
+use zencodec::errors::{ErrorCategory, InvalidKind, LimitKind, RequestError, ResourceError};
+use zencodec::how_far::{PlanError, Stop, StopOnly, StopReason};
 use zencodec::{At, CodecError, ResourceLimits, SharedPulse};
 use zenjxl::{JxlDecoderConfig, JxlError};
 
@@ -232,6 +232,13 @@ impl StopAfter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = remaining;
     }
+
+    fn remaining(&self) -> usize {
+        *self
+            .remaining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Stop for StopAfter {
@@ -293,15 +300,72 @@ fn animation_retains_job_and_call_stop_reasons_before_and_during_work() {
             reason,
         );
         assert_stop(call.render_next_frame_owned(None).unwrap_err(), reason);
+    }
+}
 
-        let mut borrowed = config(HEADERS)
+#[test]
+fn nonshareable_render_pulse_refuses_eager_work_without_consuming_a_frame() {
+    let data = fixture();
+    for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+        let job_stop = StopAfter::new(usize::MAX, reason);
+        let mut decoder = config(HEADERS)
+            .job()
+            .with_pulse(SharedPulse::new(StopOnly::new(job_stop.clone())))
+            .animation_frame_decoder(Cow::Borrowed(&data), &[])
+            .unwrap();
+        let job_before = job_stop.remaining();
+        // Alive at admission, but would stop about the start of native work.
+        let changing = StopAfter::new(4, reason);
+        let borrowed = StopOnly::borrowed(&changing);
+        for error in [
+            decoder.render_next_frame(Some(&borrowed)).err().unwrap(),
+            decoder
+                .render_next_frame_owned(Some(&borrowed))
+                .unwrap_err(),
+            decoder
+                .render_next_frame_to_sink(Some(&borrowed), &mut NoRows)
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                error.error().category(),
+                ErrorCategory::Request(RequestError::Invalid(InvalidKind::Parameters))
+            );
+            assert_eq!(
+                zencodec::find_cause::<PlanError>(&error),
+                Some(&PlanError::NotShareable)
+            );
+        }
+        assert_eq!(job_stop.remaining(), job_before - 3);
+        assert_eq!(changing.remaining(), 1);
+        assert_eq!(decoder.frame_count(), None);
+        assert!(changing.check().is_ok());
+        assert_eq!(changing.check(), Err(reason));
+
+        // Refusal happened before eager decode, so a supported retry can use
+        // the full original header allowance and deliver frame zero.
+        let first = decoder.render_next_frame_owned(None).unwrap().unwrap();
+        assert_eq!(first.frame_index(), 0);
+        assert_stop(
+            decoder
+                .render_next_frame_owned(Some(&borrowed))
+                .unwrap_err(),
+            reason,
+        );
+        changing.allow(1);
+        let next = decoder
+            .render_next_frame_owned(Some(&borrowed))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.frame_index(), 1);
+
+        let mut owned = config(HEADERS)
             .job()
             .animation_frame_decoder(Cow::Borrowed(&data), &[])
             .unwrap();
-        let after_header = StopAfter::new(2, reason);
+        let same_deadline = StopOnly::new(StopAfter::new(4, reason));
         assert_stop(
-            borrowed
-                .render_next_frame_owned(Some(&StopOnly::borrowed(&after_header)))
+            owned
+                .render_next_frame_owned(Some(&same_deadline))
                 .unwrap_err(),
             reason,
         );
