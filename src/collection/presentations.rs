@@ -358,7 +358,7 @@ pub(super) fn decode_next_details(
     let frame = complete(decoder.process(input)?)?;
     let header = frame.frame_header();
     let (width, height) = header.size;
-    let layer = frame.frame_layer_info();
+    let layer = frame.frame_layer_info()?;
     let mut planes = Vec::new();
     planes.try_reserve_exact(1 + format.extra_channel_format.len())?;
     for channels in core::iter::once(format.color_type.samples_per_pixel()).chain(

@@ -90,7 +90,7 @@ impl<'a> JxlLayers<'a> {
         self.layers.try_reserve_exact(1)?;
         let frame = complete(self.scanner.take().unwrap().process(&mut self.remaining)?)?;
         self.control.check()?;
-        let layer = frame.frame_layer_info();
+        let layer = frame.frame_layer_info()?;
         let scanner = complete(frame.skip_frame(&mut self.remaining)?)?;
         self.control.check()?;
         let image = self.origin.image(self.layers.len() as u64);
@@ -146,7 +146,7 @@ impl<'a> JxlLayers<'a> {
         for expected in &self.layers[..index] {
             self.control.check()?;
             let frame = complete(decoder.process(&mut input)?)?;
-            if frame.frame_layer_info() != *expected {
+            if frame.frame_layer_info()? != *expected {
                 return Err(Error::other("raw-layer discovery/replay disagrees").into());
             }
             // Native skip still reconstructs references needed by later layers.

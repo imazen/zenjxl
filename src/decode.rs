@@ -16,7 +16,7 @@ use jxl::api::{
     JxlColorProfile, JxlColorType, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlPixelFormat,
     ProcessingResult, states::WithImageInfo,
 };
-use zencodec::ResourceLimits;
+use zencodec::{Orientation, OrientationHint, ResourceLimits};
 
 use crate::error::JxlError;
 
@@ -262,6 +262,19 @@ pub(crate) fn map_err(e: jxl::api::Error) -> JxlError {
 pub(crate) struct StillAdmission<'a> {
     pub(crate) level: JxlCodestreamLevel,
     pub(crate) limits: Option<&'a ResourceLimits>,
+    pub(crate) orientation: OrientationHint,
+}
+
+/// Resolve the transform from the stored canvas to the requested output.
+pub(crate) fn still_output_orientation(hint: OrientationHint, intrinsic: u8) -> Orientation {
+    let intrinsic = Orientation::from_exif(intrinsic).unwrap_or_default();
+    match hint {
+        OrientationHint::Preserve => Orientation::Identity,
+        OrientationHint::Correct => intrinsic,
+        OrientationHint::ExactTransform(transform) => transform,
+        OrientationHint::CorrectAndTransform(transform) => intrinsic.then(transform),
+        _ => Orientation::Identity,
+    }
 }
 
 impl StillAdmission<'_> {
@@ -310,11 +323,22 @@ impl StillAdmission<'_> {
         let hard = ResourceLimits::none()
             .with_max_width(1 << 18)
             .with_max_height(1 << 18);
-        for (width, height) in [Some(info.size), info.preview_size].into_iter().flatten() {
+        let output = still_output_orientation(self.orientation, info.intrinsic_orientation as u8);
+        // The caller's canvas limits describe the returned raster, even if the
+        // native decoder must work in stored order to register a gain map.
+        // Preview limits still describe the separately stored preview.
+        for (size, orientation) in [
+            (Some(info.coded_size), output),
+            (info.preview_size, Orientation::Identity),
+        ] {
+            let Some((width, height)) = size else {
+                continue;
+            };
             let width = dim_to_u32(width, "width").map_err(|e| whereat::at!(e))?;
             let height = dim_to_u32(height, "height").map_err(|e| whereat::at!(e))?;
             hard.check_dimensions(width, height).map_err(limit_error)?;
             if let Some(limits) = self.limits {
+                let (width, height) = orientation.output_dimensions(width, height);
                 limits
                     .check_dimensions(width, height)
                     .map_err(limit_error)?;
@@ -1048,11 +1072,6 @@ pub(crate) fn decode_with_still_admission(
     }
     let (bytes_per_row, buf_size) =
         checked_buf_size(width, height, channels, bytes_per_sample).map_err(|e| whereat::at!(e))?;
-    if let Some(limits) = admission.and_then(|rule| rule.limits) {
-        limits
-            .check_output_size(buf_size as u64)
-            .map_err(limit_error)?;
-    }
 
     let alpha = output_alpha(info);
     let origin = color_origin(decoder.embedded_color_profile(), cicp);
@@ -1381,6 +1400,7 @@ mod tests {
         let rule = StillAdmission {
             level: JxlCodestreamLevel::Level10,
             limits: None,
+            orientation: OrientationHint::Preserve,
         };
         rule.check_geometry(&info).unwrap();
 
@@ -1391,7 +1411,7 @@ mod tests {
         ));
 
         info.preview_size = None;
-        info.size = (1, (1 << 18) + 1);
+        info.coded_size = (1, (1 << 18) + 1);
         assert!(matches!(
             rule.check_geometry(&info).unwrap_err().error(),
             JxlError::LimitExceeded(_, LimitKind::Height)

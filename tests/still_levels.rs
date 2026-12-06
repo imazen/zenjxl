@@ -84,7 +84,7 @@ fn level10_probe_output_and_decode_agree_while_level5_refuses() {
 }
 
 #[test]
-fn level10_retains_caller_geometry_input_output_and_memory_caps() {
+fn level10_retains_caller_geometry_input_pixel_and_memory_caps() {
     let data = f32_still();
     for (limits, expected) in [
         (ResourceLimits::none().with_max_width(31), LimitKind::Width),
@@ -112,24 +112,55 @@ fn level10_retains_caller_geometry_input_output_and_memory_caps() {
             ErrorCategory::Resource(ResourceError::Limits(expected))
         );
     }
-    for (limits, expected) in [
-        (
-            ResourceLimits::none().with_max_output(1),
-            LimitKind::OutputSize,
-        ),
-        (ResourceLimits::none().with_max_memory(1), LimitKind::Memory),
-    ] {
-        let error = level10()
+    let decode = |limits| {
+        level10()
             .job()
             .with_limits(limits)
             .decoder(Cow::Borrowed(&data), &[])
             .unwrap()
             .decode()
-            .unwrap_err();
-        assert_eq!(
-            error.error().category(),
-            ErrorCategory::Resource(ResourceError::Limits(expected))
-        );
+    };
+    let pixels = decode(ResourceLimits::none().with_max_pixels(511)).unwrap_err();
+    assert!(matches!(
+        zencodec::find_cause::<JxlError>(&pixels),
+        Some(JxlError::Decode(jxl::api::Error::LimitExceeded {
+            resource: "pixels",
+            actual: 512,
+            limit: 511,
+        }))
+    ));
+    let memory = decode(ResourceLimits::none().with_max_memory(1)).unwrap_err();
+    assert_eq!(
+        memory.error().category(),
+        ErrorCategory::Resource(ResourceError::Limits(LimitKind::Memory))
+    );
+}
+
+#[test]
+fn decode_ignores_encode_only_output_budget() {
+    let wide = f32_still();
+    let strict = include_bytes!("fixtures/orientation5_transpose.jxl").as_slice();
+    for (config, data) in [
+        (JxlDecoderConfig::new(), strict),
+        (level10(), wide.as_slice()),
+    ] {
+        let decode = |limits| {
+            config
+                .clone()
+                .job()
+                .with_limits(limits)
+                .decoder(Cow::Borrowed(data), &[])
+                .unwrap()
+                .decode()
+                .unwrap()
+        };
+        let unrestricted = decode(ResourceLimits::none());
+        let capped = decode(ResourceLimits::none().with_max_output(1));
+        assert_eq!(capped.pixels().format(), unrestricted.pixels().format());
+        let unrestricted_pixels = unrestricted.pixels();
+        let expected = unrestricted_pixels.to_contiguous_bytes().unwrap();
+        assert!(expected.len() > 1);
+        assert_eq!(capped.pixels().to_contiguous_bytes().unwrap(), expected);
     }
 }
 

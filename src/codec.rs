@@ -1864,7 +1864,7 @@ mod decoding {
         JxlInfo, JxlLimits, StillAdmission, adopt_pixels, alloc_pixel_storage, choose_pixel_format,
         color_origin, decode_with_options_oriented, decode_with_still_admission,
         extract_color_info, hdr_metadata, is_hdr_or_wide_gamut, map_err, output_alpha, probe,
-        probe_output,
+        probe_output, still_output_orientation,
     };
 
     /// Determine the decoder `parallel` flag from limits.
@@ -2541,6 +2541,7 @@ mod decoding {
             let admission = StillAdmission {
                 level: self.max_still_codestream_level,
                 limits: self.limits.as_ref(),
+                orientation: self.orientation,
             };
             let stop = self
                 .pulse
@@ -2640,35 +2641,6 @@ mod decoding {
                 OrientationHint::Preserve | OrientationHint::Correct => Orientation::Identity,
                 OrientationHint::CorrectAndTransform(t) | OrientationHint::ExactTransform(t) => t,
                 // Future `#[non_exhaustive]` variant: no extra transform.
-                _ => Orientation::Identity,
-            }
-        }
-
-        /// The total [`Orientation`] the decode pipeline applies to the *stored*
-        /// pixels for `hint` — the decoder's native bake composed with the extra
-        /// transform. This is what [`OutputInfo::orientation_applied`] wants (the
-        /// framework derives "remaining for the caller" from it).
-        ///
-        /// `info` must come from a probe in the matching orientation mode so its
-        /// [`JxlInfo::intrinsic_orientation`] is populated.
-        ///
-        /// - [`Preserve`](OrientationHint::Preserve): nothing applied →
-        ///   [`Identity`](Orientation::Identity); the caller still owns the intrinsic
-        ///   orientation.
-        /// - [`Correct`](OrientationHint::Correct): the decoder applied the intrinsic
-        ///   correction.
-        /// - [`ExactTransform(t)`](OrientationHint::ExactTransform): only `t` (EXIF
-        ///   ignored).
-        /// - [`CorrectAndTransform(t)`](OrientationHint::CorrectAndTransform): the
-        ///   intrinsic correction then `t`.
-        fn total_applied_orientation(info: &JxlInfo, hint: OrientationHint) -> Orientation {
-            let intrinsic = Orientation::from_exif(info.intrinsic_orientation).unwrap_or_default();
-            match hint {
-                OrientationHint::Preserve => Orientation::Identity,
-                OrientationHint::Correct => intrinsic,
-                OrientationHint::ExactTransform(t) => t,
-                OrientationHint::CorrectAndTransform(t) => intrinsic.then(t),
-                // Future `#[non_exhaustive]` variant: nothing applied.
                 _ => Orientation::Identity,
             }
         }
@@ -2896,7 +2868,8 @@ mod decoding {
                 // the decoder's native bake (intrinsic on the bake path, Identity on
                 // preserve) composed with the extra transform. Reported so the
                 // framework's "remaining for caller" arithmetic stays correct.
-                let applied = Self::total_applied_orientation(&info, self.orientation);
+                let applied =
+                    still_output_orientation(self.orientation, info.intrinsic_orientation);
                 Ok(OutputInfo::full_decode(ow, oh, native_desc)
                     .with_alpha(info.has_alpha)
                     .with_orientation_applied(applied))
@@ -3083,6 +3056,7 @@ mod decoding {
                     Some(StillAdmission {
                         level: self.max_still_codestream_level,
                         limits: self.limits.as_ref(),
+                        orientation: self.orientation,
                     }),
                 )?;
 
@@ -3143,9 +3117,9 @@ mod decoding {
                 };
 
                 let hint = if reconstruct_in_stored_order && adjust_orientation {
-                    OrientationHint::ExactTransform(JxlDecodeJob::total_applied_orientation(
-                        &result.info,
+                    OrientationHint::ExactTransform(still_output_orientation(
                         self.orientation,
+                        result.info.intrinsic_orientation,
                     ))
                 } else {
                     self.orientation
