@@ -77,7 +77,7 @@ pub ValidationError::NoiseInLosslessMode
 pub struct JxlDecodeOutput
 pub JxlDecodeOutput::gain_map: core::option::Option<zenjxl_decoder::container::gain_map::GainMapBundle>
 pub JxlDecodeOutput::info: JxlInfo
-pub JxlDecodeOutput::pixels: zenpixels::buffer::PixelBuf
+pub JxlDecodeOutput::pixels: zenpixels::raster::PixelBuf
 pub struct JxlExtraChannelInfo
 pub JxlExtraChannelInfo::alpha_associated: bool
 pub JxlExtraChannelInfo::bits_per_sample: u8
