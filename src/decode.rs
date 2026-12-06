@@ -12,9 +12,11 @@ use zenpixels::{
 use alloc::string::{String, ToString};
 
 use jxl::api::{
-    ExtraChannel, GainMapBundle, JxlBitDepth, JxlColorEncoding, JxlColorProfile, JxlColorType,
-    JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlPixelFormat, ProcessingResult,
+    ExtraChannel, GainMapBundle, JxlBitDepth, JxlCodestreamLevel, JxlColorEncoding,
+    JxlColorProfile, JxlColorType, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlPixelFormat,
+    ProcessingResult, states::WithImageInfo,
 };
+use zencodec::ResourceLimits;
 
 use crate::error::JxlError;
 
@@ -250,7 +252,131 @@ pub(crate) fn map_err(e: jxl::api::Error) -> JxlError {
     if matches!(e, jxl::api::Error::ProgressiveRejected) {
         return JxlError::ProgressiveRejected;
     }
+    if let Some(reason) = e.stop_reason() {
+        return JxlError::Cancelled(reason);
+    }
     JxlError::Decode(e)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StillAdmission<'a> {
+    pub(crate) level: JxlCodestreamLevel,
+    pub(crate) limits: Option<&'a ResourceLimits>,
+}
+
+impl StillAdmission<'_> {
+    fn configure(
+        self,
+        options: &mut JxlDecoderOptions,
+        input_len: usize,
+    ) -> Result<(), At<JxlError>> {
+        options.limits.max_codestream_level = self.level;
+        if self.level == JxlCodestreamLevel::Level10 {
+            let max_pixels = 1 << 28;
+            options.limits.max_pixels = Some(
+                options
+                    .limits
+                    .max_pixels
+                    .unwrap_or(max_pixels)
+                    .min(max_pixels),
+            );
+            options.limits.max_extra_channels = Some(4);
+            let max_icc = 1 << 22;
+            options.limits.max_icc_size =
+                Some(options.limits.max_icc_size.unwrap_or(max_icc).min(max_icc));
+        }
+        if let Some(limits) = self.limits {
+            limits
+                .check_input_size(input_len as u64)
+                .map_err(limit_error)?;
+            if let Some(max) = limits.max_pixels {
+                let max = usize::try_from(max).unwrap_or(usize::MAX);
+                options.limits.max_pixels = Some(options.limits.max_pixels.unwrap_or(max).min(max));
+            }
+            if let Some(max) = limits.max_memory_bytes {
+                options.limits.max_memory_bytes =
+                    Some(options.limits.max_memory_bytes.unwrap_or(max).min(max));
+            }
+        }
+        options
+            .stop
+            .check()
+            .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))
+    }
+
+    fn check_geometry(self, info: &jxl::api::JxlBasicInfo) -> Result<(), At<JxlError>> {
+        // At WithImageInfo the native decoder has parsed headers and ICC. It
+        // has yet to read the preview or first frame and allocate image planes.
+        let hard = ResourceLimits::none()
+            .with_max_width(1 << 18)
+            .with_max_height(1 << 18);
+        for (width, height) in [Some(info.size), info.preview_size].into_iter().flatten() {
+            let width = dim_to_u32(width, "width").map_err(|e| whereat::at!(e))?;
+            let height = dim_to_u32(height, "height").map_err(|e| whereat::at!(e))?;
+            hard.check_dimensions(width, height).map_err(limit_error)?;
+            if let Some(limits) = self.limits {
+                limits
+                    .check_dimensions(width, height)
+                    .map_err(limit_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn limit_error(error: zencodec::LimitExceeded) -> At<JxlError> {
+    whereat::at!(JxlError::LimitExceeded(error.to_string(), error.kind()))
+}
+
+fn read_native_header(
+    input: &mut &[u8],
+    options: JxlDecoderOptions,
+) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
+    match JxlDecoder::new(options)
+        .process(input)
+        .map_err(|error| error.map_error(map_err))?
+    {
+        ProcessingResult::Complete { result } => Ok(result),
+        ProcessingResult::NeedsMoreInput { .. } => Err(whereat::at!(JxlError::UnexpectedEof(
+            "JXL: insufficient data for header".into(),
+        ))),
+    }
+}
+
+fn read_header(
+    input: &mut &[u8],
+    make_options: impl Fn() -> JxlDecoderOptions,
+    admission: Option<StillAdmission<'_>>,
+) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
+    let mut options = make_options();
+    let Some(rule) = admission else {
+        return read_native_header(input, options);
+    };
+    rule.configure(&mut options, input.len())?;
+    let stop = options.stop.clone();
+    let decoder = if rule.level == JxlCodestreamLevel::Level10 {
+        let original = *input;
+        let decoder = read_native_header(input, options)?;
+        if decoder.basic_info().animation.is_some() {
+            drop(decoder);
+            *input = original;
+            let mut strict = make_options();
+            StillAdmission {
+                level: JxlCodestreamLevel::Level5,
+                ..rule
+            }
+            .configure(&mut strict, input.len())?;
+            read_native_header(input, strict)?
+        } else {
+            decoder
+        }
+    } else {
+        read_native_header(input, options)?
+    };
+    stop.check()
+        .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+    rule.check_geometry(decoder.basic_info())?;
+    Ok(decoder)
 }
 
 /// Convert a header-reported dimension (`usize`) to `u32` with a checked cast.
@@ -612,7 +738,7 @@ pub(crate) fn convert_extra_channels(
 /// [`JxlInfo::coded_width`]/[`coded_height`](JxlInfo::coded_height) and
 /// [`JxlInfo::intrinsic_orientation`] surface the stored values.
 pub fn probe(data: &[u8]) -> Result<JxlInfo, At<JxlError>> {
-    probe_with_orientation(data, true)
+    probe_output(data, true, None, None).map(|(info, _)| info)
 }
 
 /// Probe JXL metadata with explicit control over orientation reporting.
@@ -625,42 +751,28 @@ pub fn probe(data: &[u8]) -> Result<JxlInfo, At<JxlError>> {
 ///
 /// `coded_width`/`coded_height` and `intrinsic_orientation` are populated the
 /// same way in both modes (always the stored values).
-pub(crate) fn probe_with_orientation(
-    data: &[u8],
-    adjust_orientation: bool,
-) -> Result<JxlInfo, At<JxlError>> {
-    probe_output(data, adjust_orientation).map(|(info, _)| info)
-}
-
 pub(crate) fn probe_output(
     data: &[u8],
     adjust_orientation: bool,
+    admission: Option<StillAdmission<'_>>,
+    stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
 ) -> Result<(JxlInfo, PixelFormat), At<JxlError>> {
-    let mut options = JxlDecoderOptions::default();
-    options.adjust_orientation = adjust_orientation;
-    // Probe-specific limits: only header parsing is needed, so use tight bounds.
-    // - ICC 1MB: covers all real-world ICC profiles (typical sRGB is 0.5-3KB)
-    // - 64MB memory: bounds total allocations during header+ICC parsing
-    // - Minimal tree/patch/spline limits since we don't decode frames
-    options.limits.max_icc_size = Some(1 << 20); // 1 MB (vs 256 MB default)
-    options.limits.max_memory_bytes = Some(64 << 20); // 64 MB
-    options.limits.max_tree_size = Some(1 << 16); // 64K nodes
-    options.limits.max_patches = Some(0); // no patches during probe
-    options.limits.max_spline_points = Some(0); // no splines during probe
-    let decoder = JxlDecoder::new(options);
-
-    let mut input = data;
-    let result = decoder
-        .process(&mut input)
-        .map_err(|e| e.map_error(map_err))?;
-    let mut decoder = match result {
-        ProcessingResult::Complete { result } => result,
-        ProcessingResult::NeedsMoreInput { .. } => {
-            return Err(whereat::at!(JxlError::UnexpectedEof(
-                "JXL: insufficient data for header".into(),
-            )));
+    let make_options = || {
+        let mut options = JxlDecoderOptions::default();
+        options.adjust_orientation = adjust_orientation;
+        // Only header parsing is needed. Bound header and ICC allocations.
+        options.limits.max_icc_size = Some(1 << 20);
+        options.limits.max_memory_bytes = Some(64 << 20);
+        options.limits.max_tree_size = Some(1 << 16);
+        options.limits.max_patches = Some(0);
+        options.limits.max_spline_points = Some(0);
+        if let Some(stop) = &stop {
+            options.stop = stop.clone();
         }
+        options
     };
+    let mut input = data;
+    let mut decoder = read_header(&mut input, make_options, admission)?;
 
     let info = decoder.basic_info();
     // `size` is the emitted geometry (display dims when adjusting, coded dims
@@ -831,48 +943,57 @@ pub(crate) fn decode_with_options_oriented(
     reject_progressive: bool,
     alloc_pref: zencodec::resources::AllocPreference,
 ) -> Result<JxlDecodeOutput, At<JxlError>> {
-    let mut options = JxlDecoderOptions::default();
-    options.adjust_orientation = adjust_orientation;
-    options.reject_progressive = reject_progressive;
+    decode_with_still_admission(
+        data,
+        limits,
+        preferred,
+        parallel,
+        stop,
+        adjust_orientation,
+        reject_progressive,
+        alloc_pref,
+        None,
+    )
+}
 
-    if let Some(p) = parallel {
-        options.parallel = p;
-    }
-
-    if let Some(lim) = limits {
-        if let Some(max_px) = lim.max_pixels {
-            // Saturate u64 → usize on 32-bit targets so a high u64 limit
-            // doesn't truncate to a small usize cap.
-            options.limits.max_pixels = Some(usize::try_from(max_px).unwrap_or(usize::MAX));
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_with_still_admission(
+    data: &[u8],
+    limits: Option<&JxlLimits>,
+    preferred: &[PixelFormat],
+    parallel: Option<bool>,
+    stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
+    adjust_orientation: bool,
+    reject_progressive: bool,
+    alloc_pref: zencodec::resources::AllocPreference,
+    admission: Option<StillAdmission<'_>>,
+) -> Result<JxlDecodeOutput, At<JxlError>> {
+    let make_options = || {
+        let mut options = JxlDecoderOptions::default();
+        options.adjust_orientation = adjust_orientation;
+        options.reject_progressive = reject_progressive;
+        if let Some(p) = parallel {
+            options.parallel = p;
         }
-        if let Some(max_mem) = lim.max_memory_bytes {
-            // jxl-rs takes max_memory_bytes as u64; pass through directly so
-            // the wrapper's memory cap is honored end-to-end.
-            options.limits.max_memory_bytes = Some(max_mem);
+        if admission.is_none()
+            && let Some(lim) = limits
+        {
+            if let Some(max_px) = lim.max_pixels {
+                // Saturate on 32-bit targets instead of truncating a high limit.
+                options.limits.max_pixels = Some(usize::try_from(max_px).unwrap_or(usize::MAX));
+            }
+            if let Some(max_mem) = lim.max_memory_bytes {
+                options.limits.max_memory_bytes = Some(max_mem);
+            }
         }
-    }
-
-    // Forward stop token for cooperative cancellation.
-    if let Some(stop) = stop {
-        options.stop = stop;
-    }
-
-    let completion_stop = options.stop.clone();
-    let decoder = JxlDecoder::new(options);
-
+        if let Some(stop) = &stop {
+            options.stop = stop.clone();
+        }
+        options
+    };
     // Phase 1: parse header
     let mut input = data;
-    let result = decoder
-        .process(&mut input)
-        .map_err(|e| e.map_error(map_err))?;
-    let mut decoder = match result {
-        ProcessingResult::Complete { result } => result,
-        ProcessingResult::NeedsMoreInput { .. } => {
-            return Err(whereat::at!(JxlError::UnexpectedEof(
-                "JXL: insufficient data for header".into(),
-            )));
-        }
-    };
+    let mut decoder = read_header(&mut input, make_options, admission)?;
 
     let info = decoder.basic_info();
     // `size` is the emitted geometry — display dims when `adjust_orientation`
@@ -925,6 +1046,13 @@ pub(crate) fn decode_with_options_oriented(
         lim.validate(width_u32, height_u32, bpp)
             .map_err(|e| whereat::at!(e))?;
     }
+    let (bytes_per_row, buf_size) =
+        checked_buf_size(width, height, channels, bytes_per_sample).map_err(|e| whereat::at!(e))?;
+    if let Some(limits) = admission.and_then(|rule| rule.limits) {
+        limits
+            .check_output_size(buf_size as u64)
+            .map_err(limit_error)?;
+    }
 
     let alpha = output_alpha(info);
     let origin = color_origin(decoder.embedded_color_profile(), cicp);
@@ -948,8 +1076,6 @@ pub(crate) fn decode_with_options_oriented(
     // The output buffer is sized straight from the (untrusted) header
     // dimensions, so it honors `alloc_pref` with a *fallible* site default —
     // see the function docs.
-    let (bytes_per_row, buf_size) =
-        checked_buf_size(width, height, channels, bytes_per_sample).map_err(|e| whereat::at!(e))?;
     let mut buf = alloc_pixel_storage(chosen.channel_type, alloc_pref, buf_size)?;
 
     let output = JxlOutputBuffer::new(buf.as_bytes_mut(), height, bytes_per_row);
@@ -1006,9 +1132,10 @@ pub(crate) fn decode_with_options_oriented(
         .with_hdr(hdr);
     measure_integer_depth(&mut pixels);
 
-    completion_stop
-        .check()
-        .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+    if let Some(stop) = stop {
+        stop.check()
+            .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+    }
 
     Ok(JxlDecodeOutput {
         pixels,
@@ -1243,6 +1370,33 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn level10_header_checks_keep_level5_canvas_and_preview_axes() {
+        use zencodec::errors::LimitKind;
+
+        let mut bytes: &[u8] = include_bytes!("../tests/fixtures/orientation5_transpose.jxl");
+        let decoder = read_native_header(&mut bytes, JxlDecoderOptions::default()).unwrap();
+        let mut info = decoder.basic_info().clone();
+        let rule = StillAdmission {
+            level: JxlCodestreamLevel::Level10,
+            limits: None,
+        };
+        rule.check_geometry(&info).unwrap();
+
+        info.preview_size = Some(((1 << 18) + 1, 1));
+        assert!(matches!(
+            rule.check_geometry(&info).unwrap_err().error(),
+            JxlError::LimitExceeded(_, LimitKind::Width)
+        ));
+
+        info.preview_size = None;
+        info.size = (1, (1 << 18) + 1);
+        assert!(matches!(
+            rule.check_geometry(&info).unwrap_err().error(),
+            JxlError::LimitExceeded(_, LimitKind::Height)
+        ));
+    }
 
     #[test]
     fn rgb_output_keeps_nonstandard_white_point() {

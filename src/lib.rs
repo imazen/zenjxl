@@ -96,6 +96,10 @@ pub use codec::{DistanceSource, JxlEncodePlan, LosslessPlan, LossyPlan};
 #[cfg(all(feature = "zencodec", feature = "decode"))]
 pub use codec::{JxlAnimationFrameDecoder, JxlDecodeJob, JxlDecoder, JxlDecoderConfig};
 
+/// Conformance level chosen by a caller for primary still decoding.
+#[cfg(all(feature = "zencodec", feature = "decode"))]
+pub use jxl::api::JxlCodestreamLevel;
+
 // Re-export encoder config types for callers.
 #[cfg(feature = "encode")]
 pub use jxl_encoder::{LosslessConfig, LossyConfig, PixelLayout};

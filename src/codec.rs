@@ -1848,8 +1848,8 @@ mod decoding {
     use alloc::string::ToString;
 
     use jxl::api::{
-        ExtraChannel, JxlDecoder as JxlRsDecoder, JxlDecoderOptions, JxlOutputBuffer,
-        ProcessingResult,
+        ExtraChannel, JxlCodestreamLevel, JxlDecoder as JxlRsDecoder, JxlDecoderOptions,
+        JxlOutputBuffer, ProcessingResult,
     };
     use zencodec::decode::{
         AnimationFrame, DecodeCapabilities, DecodeOutput, DecodePolicy, OutputInfo,
@@ -1861,9 +1861,10 @@ mod decoding {
     use enough::Stop;
 
     use crate::decode::{
-        JxlInfo, JxlLimits, adopt_pixels, alloc_pixel_storage, choose_pixel_format, color_origin,
-        decode_with_options_oriented, extract_color_info, hdr_metadata, is_hdr_or_wide_gamut,
-        map_err, output_alpha, probe, probe_output, probe_with_orientation,
+        JxlInfo, JxlLimits, StillAdmission, adopt_pixels, alloc_pixel_storage, choose_pixel_format,
+        color_origin, decode_with_options_oriented, decode_with_still_admission,
+        extract_color_info, hdr_metadata, is_hdr_or_wide_gamut, map_err, output_alpha, probe,
+        probe_output,
     };
 
     /// Determine the decoder `parallel` flag from limits.
@@ -2265,7 +2266,7 @@ mod decoding {
     /// Implements [`zencodec::decode::DecoderConfig`].
     #[derive(Clone, Debug, Default)]
     pub struct JxlDecoderConfig {
-        _priv: (),
+        max_still_codestream_level: JxlCodestreamLevel,
     }
 
     impl JxlDecoderConfig {
@@ -2273,10 +2274,22 @@ mod decoding {
             Self::default()
         }
 
+        /// Select the maximum codestream level for primary still probes and
+        /// pixel decoding. The default is Level 5.
+        ///
+        /// Level 10 permits higher sample precision and wider Modular bounds.
+        /// Still canvas and preview retain Level 5 axis, area and ICC bounds,
+        /// and tighter request limits still apply. Animation and recursive
+        /// auxiliary codestreams retain Level 5.
+        #[must_use]
+        pub fn with_max_still_codestream_level(mut self, level: JxlCodestreamLevel) -> Self {
+            self.max_still_codestream_level = level;
+            self
+        }
+
         /// Fail-fast validation of the configured decoder parameters.
         ///
-        /// Currently a no-op: [`JxlDecoderConfig`] has no tunable fields
-        /// — all decode policy lives on [`JxlDecodeJob`] and is set per-call.
+        /// Both selectable conformance levels are valid decoder settings.
         /// The method exists so callers can write the same
         /// `cfg.validate()?` pattern across encoder and decoder configs in
         /// generic batch code.
@@ -2330,6 +2343,7 @@ mod decoding {
                 limits: None,
                 policy: DecodePolicy::none(),
                 pulse: None,
+                max_still_codestream_level: self.max_still_codestream_level,
                 start_frame_index: 0,
                 extract_gain_map: false,
                 gain_map_render: zencodec::gainmap::GainMapRender::default(),
@@ -2383,6 +2397,7 @@ mod decoding {
         limits: Option<ResourceLimits>,
         policy: DecodePolicy,
         pulse: Option<zencodec::SharedPulse>,
+        max_still_codestream_level: JxlCodestreamLevel,
         start_frame_index: u32,
         extract_gain_map: bool,
         /// Gain-map rendition intent (zencodec 0.1.21). `Components` (and
@@ -2520,6 +2535,23 @@ mod decoding {
                 max_pixels: l.max_pixels,
                 max_memory_bytes: l.max_memory_bytes,
             })
+        }
+
+        fn probe_primary(&self, data: &[u8]) -> Result<(JxlInfo, PixelFormat), At<JxlError>> {
+            let admission = StillAdmission {
+                level: self.max_still_codestream_level,
+                limits: self.limits.as_ref(),
+            };
+            let stop = self
+                .pulse
+                .clone()
+                .map(|pulse| Arc::new(pulse) as Arc<dyn Stop>);
+            probe_output(
+                data,
+                Self::decoder_adjust_orientation(self.orientation),
+                Some(admission),
+                stop,
+            )
         }
     }
 
@@ -2838,28 +2870,9 @@ mod decoding {
 
         fn probe(&self, data: &[u8]) -> Result<ImageInfo, At<zencodec::CodecError>> {
             (move || -> Result<ImageInfo, At<JxlError>> {
-                // Enforce input size limit.
-                if let Some(ref limits) = self.limits {
-                    limits.check_input_size(data.len() as u64).map_err(|e| {
-                        whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
-                    })?;
-                }
                 // Probe in the same orientation mode the decode will use, so the
                 // reported dims + orientation match what `decode` emits.
-                let info = probe_with_orientation(
-                    data,
-                    Self::decoder_adjust_orientation(self.orientation),
-                )?;
-                // Enforce dimension limits after probing the header. The post-decode
-                // extra transform (ExactTransform/CorrectAndTransform) only reorders
-                // pixels, so the buffer size to bound is the emitted geometry here.
-                if let Some(ref limits) = self.limits {
-                    limits
-                        .check_dimensions(info.width, info.height)
-                        .map_err(|e| {
-                            whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
-                        })?;
-                }
+                let (info, _) = self.probe_primary(data)?;
                 let image_info =
                     Self::jxl_info_to_image_info(&info).with_source_encoding_details(info);
                 // Fold in the extra transform's dims/Identity for the bake hints
@@ -2872,25 +2885,9 @@ mod decoding {
 
         fn output_info(&self, data: &[u8]) -> Result<OutputInfo, At<zencodec::CodecError>> {
             (move || -> Result<OutputInfo, At<JxlError>> {
-                // Enforce input size limit.
-                if let Some(ref limits) = self.limits {
-                    limits.check_input_size(data.len() as u64).map_err(|e| {
-                        whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
-                    })?;
-                }
                 // Probe in the chosen orientation mode so `info` carries the emitted
                 // (decoder-native) geometry; the extra transform is folded in below.
-                let (info, native_desc) =
-                    probe_output(data, Self::decoder_adjust_orientation(self.orientation))?;
-                // Bound the actual decode against the decoder-native geometry (the
-                // extra transform only reorders pixels, never grows the buffer).
-                if let Some(ref limits) = self.limits {
-                    limits
-                        .check_dimensions(info.width, info.height)
-                        .map_err(|e| {
-                            whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
-                        })?;
-                }
+                let (info, native_desc) = self.probe_primary(data)?;
                 // Final emitted geometry = decoder-native geometry with the extra
                 // transform's axis-swap folded in.
                 let extra = Self::extra_orientation(self.orientation);
@@ -2924,6 +2921,7 @@ mod decoding {
                     limits: self.limits,
                     policy: self.policy,
                     pulse: self.pulse,
+                    max_still_codestream_level: self.max_still_codestream_level,
                     preferred: preferred.to_vec(),
                     extract_gain_map: self.extract_gain_map,
                     gain_map_render: self.gain_map_render,
@@ -3030,6 +3028,7 @@ mod decoding {
         limits: Option<ResourceLimits>,
         policy: DecodePolicy,
         pulse: Option<zencodec::SharedPulse>,
+        max_still_codestream_level: JxlCodestreamLevel,
         preferred: Vec<PixelFormat>,
         extract_gain_map: bool,
         gain_map_render: zencodec::gainmap::GainMapRender,
@@ -3072,7 +3071,7 @@ mod decoding {
                         self.gain_map_render,
                         zencodec::gainmap::GainMapRender::ReconstructHdr { .. }
                     );
-                let result = decode_with_options_oriented(
+                let result = decode_with_still_admission(
                     &self.data,
                     native_limits.as_ref(),
                     &self.preferred,
@@ -3081,6 +3080,10 @@ mod decoding {
                     adjust_orientation && !reconstruct_in_stored_order,
                     reject_progressive,
                     alloc_pref,
+                    Some(StillAdmission {
+                        level: self.max_still_codestream_level,
+                        limits: self.limits.as_ref(),
+                    }),
                 )?;
 
                 let info = JxlDecodeJob::apply_policy(

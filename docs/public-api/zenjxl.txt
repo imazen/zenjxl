@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenjxl.txt 100 lines (supported surface) | zenjxl.features.txt 88 added (features: butteraugli-loop,collections,decode,encode,inventory,jpeg-lossy,metadata-rewrite,parallel,reconstruct-hdr,threads,zencodec) | zenjxl.internal.txt 237 lines (11 hidden + 400 excluded-feature)
+# files: zenjxl.txt 100 lines (supported surface) | zenjxl.features.txt 90 added (features: butteraugli-loop,collections,decode,encode,inventory,jpeg-lossy,metadata-rewrite,parallel,reconstruct-hdr,threads,zencodec) | zenjxl.internal.txt 237 lines (11 hidden + 400 excluded-feature)
 
 ## summary
 #
