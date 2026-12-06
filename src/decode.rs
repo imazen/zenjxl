@@ -421,12 +421,15 @@ pub(crate) fn read_header(
     let stop = options.stop.clone();
     let decoder = if rule.mode.level() == JxlCodestreamLevel::Level10 {
         let original = *input;
+        let max_frame_headers = options.limits.max_frame_headers;
         let decoder = read_native_header(input, options)?;
         if decoder.basic_info().animation.is_some() != rule.mode.is_animation() {
             drop(decoder);
             *input = original;
             let mut strict = make_options();
             // Both attempts stop at image-info, before parsing any frame header.
+            // Keep the handle's effective header ceiling when tightening conformance.
+            strict.limits.max_frame_headers = max_frame_headers;
             HeaderAdmission {
                 mode: CodestreamAdmission::Still(JxlCodestreamLevel::Level5),
                 ..rule
@@ -1466,6 +1469,37 @@ mod tests {
                 JxlCodestreamLevel::Level10
             );
         }
+    }
+
+    #[cfg(feature = "zencodec")]
+    #[test]
+    fn level10_still_fallback_keeps_native_zero_header_ceiling() {
+        let data = read_jxl_test_file("with_preview.jxl");
+        let mut input = data.as_slice();
+        let rule = HeaderAdmission {
+            mode: CodestreamAdmission::Animation(NonZeroU64::new(2)),
+            limits: None,
+            orientation: OrientationHint::Correct,
+        };
+        let decoder = read_header(
+            &mut input,
+            || {
+                JxlDecoderOptions::default()
+                    .with_limits(jxl::api::JxlDecoderLimits::default().with_max_frame_headers(0))
+            },
+            Some(rule),
+        )
+        .unwrap();
+        assert!(decoder.basic_info().animation.is_none());
+        let error = decoder.process(&mut input).err().unwrap();
+        assert!(matches!(
+            error.error(),
+            jxl::api::Error::LimitExceeded {
+                resource: "frame_headers",
+                actual: 1,
+                limit: 0,
+            }
+        ));
     }
 
     #[test]

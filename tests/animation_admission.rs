@@ -18,9 +18,13 @@ const VISIBLE: u32 = 6;
 const HEADERS: u64 = 7;
 
 fn fixture() -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../zenjxl-decoder/zenjxl-decoder/resources/test/animation_seek_keyframe_then_patches.jxl",
-    );
+    read_fixture("animation_seek_keyframe_then_patches.jxl")
+}
+
+fn read_fixture(name: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../zenjxl-decoder/zenjxl-decoder/resources/test")
+        .join(name);
     std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
@@ -50,6 +54,50 @@ impl DecodeRowSink for NoRows {
     ) -> Result<zenpixels::PixelViewMut<'_>, SinkError> {
         panic!("failed animation must not publish rows")
     }
+}
+
+#[test]
+fn level10_still_fallback_keeps_the_handle_header_budget() {
+    let data = read_fixture("with_preview.jxl");
+    let open = |config: JxlDecoderConfig| {
+        config
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&data), &[])
+            .expect("the opener reads image info without charging a frame header")
+    };
+    let mut baseline = open(JxlDecoderConfig::new());
+    let mut exact_fit = open(config(2));
+    let expected = baseline.render_next_frame_owned(None).unwrap().unwrap();
+    let frame = exact_fit.render_next_frame_owned(None).unwrap().unwrap();
+    let pixels = frame.pixels();
+    assert_eq!((pixels.width(), pixels.height()), (64, 64));
+    assert_eq!(frame.frame_index(), 0);
+    assert_eq!(frame.duration(), expected.duration());
+    assert_eq!(pixels.format(), expected.pixels().format());
+    assert_eq!(
+        pixels.to_contiguous_bytes().unwrap(),
+        expected.pixels().to_contiguous_bytes().unwrap()
+    );
+    assert!(baseline.render_next_frame_owned(None).unwrap().is_none());
+    assert!(exact_fit.render_next_frame_owned(None).unwrap().is_none());
+
+    let mut short = open(config(1));
+    let Err(first) = short.render_next_frame(None) else {
+        panic!("a preview plus the still need two headers");
+    };
+    for error in [
+        first,
+        short.render_next_frame_owned(None).unwrap_err(),
+        short
+            .render_next_frame_to_sink(None, &mut NoRows)
+            .unwrap_err(),
+    ] {
+        let Some(JxlError::Decode(native)) = zencodec::find_cause::<JxlError>(&error) else {
+            panic!("missing native header limit: {error:?}");
+        };
+        assert_header_limit(native, 1);
+    }
+    assert_eq!(short.frame_count(), None);
 }
 
 #[test]
