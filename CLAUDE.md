@@ -4,6 +4,13 @@ Thin Rust wrapper around `jxl-encoder` (pure-Rust JPEG XL encoder) and `zenjxl-d
 
 ## Known Bugs
 
+- Resolved pixel 0.6 integration: jxl-encoder 0.5.0 at `6618b8e3`
+  supplies the same pixel 0.6 Orientation and checked gain-map metadata types
+  as zenjxl's pinned converter and zenmeta. This removes the previous 0.5
+  identity mismatch on zencodec encode and the JPEG/HDR feature chain.
+  The unchanged one-contract graph check and the default and all-feature
+  runtime tests pass with the new pin.
+
 - The integration graph pins the paired pixel, codec, HDR and JPEG sources.
   External roots need the same patches until publication. Use
   `just contract-identity` to check the resolved shared types.

@@ -29,12 +29,12 @@ enough = "0.4.5"
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"], optional = true }
 # Shared optional-Pulse contract; paired releases resolve through the root patches.
 zencodec = { version = ">=0.2.0, <0.4.0" }
-zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["icc", "rgb"] }
+zenpixels = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["icc", "rgb"] }
 # Pixel orientation, HDR measurements, and export ICC profiles for the adapter.
-zenpixels-convert = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
+zenpixels-convert = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
 linear-srgb = { version = "0.6.13"}
 jxl = { version = "0.4.0", package = "zenjxl-decoder", optional = true }
-jxl-encoder = { version = "0.4.0", optional = true, default-features = false, features = ["std", "convenience"] }
+jxl-encoder = { version = "0.5.0", optional = true, default-features = false, features = ["std", "convenience"] }
 # Source-quality detection (header-only) for the inferred-target floor predictor
 # (jpeg-lossy feature). That feature explicitly enables zenjpeg metadata
 # for its quality probe; default features remain disabled.
@@ -46,17 +46,17 @@ zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 # Unpublished paired contract and native backends, pinned for reproducible CI.
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "b82c0969f416513f9b8f02552ce4b254e60b7ee8" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "3bb03416a8de6e9057088898c392893b0f5f9402" }
-zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "0a2d8858a4aa4e13e06b9e9e4f512bf86df44388" }
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e1c366b089b29511ef66f1b5af5d9e208dbff5d1" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "6618b8e35741606e644878665b5cb112c1a6be4a" }
+zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "885b5bfcb32c1ec967c60ff876010995586c4554" }
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "33a8f828e00461a7e2bf8fee9d5ead989eed2fb7" }
 butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
 garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
 linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "b4de0a6c45f5bd117415eb8713969b103561b05b" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
 
 [dev-dependencies]
 # Raw-frame capture + lazy symbolization for the per-site allocation profiler

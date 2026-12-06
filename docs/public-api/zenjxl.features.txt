@@ -13,7 +13,7 @@
 #   pub types (struct/enum/trait/alias)        17
 #   pub consts/statics                          1
 #   free functions                              6
-#   inherent methods                           15
+#   inherent methods                           17
 #   struct fields                              16
 #   enum variants                               8
 #   trait roster entries (type × trait)        37
@@ -21,12 +21,12 @@
 #   auto-trait exceptions                       6
 #
 # per-module pub lines:
-#   (root)                           27
+#   (root)                           29
 #   collection                       12
 #   jpeg_lossy                       26
 #   metadata                          1
 
-## items (66 lines)
+## items (68 lines)
 
 pub mod collection
 pub struct collection::JxlCollectionConfig
@@ -82,6 +82,8 @@ pub struct JxlDecoder<'a>
 pub struct JxlDecoderConfig
 pub fn JxlDecoderConfig::new() -> Self
 pub fn JxlDecoderConfig::validate(&self) -> core::result::Result<(), ValidationError>
+pub fn JxlDecoderConfig::with_level10_animation(self, core::num::nonzero::NonZeroU64) -> Self
+pub fn JxlDecoderConfig::with_max_still_codestream_level(self, zenjxl_decoder::api::options::JxlCodestreamLevel) -> Self
 pub struct JxlEncodeJob
 pub struct JxlEncoder
 pub struct JxlEncoderConfig

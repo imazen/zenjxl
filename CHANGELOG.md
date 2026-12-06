@@ -4,7 +4,10 @@
 
 ### QUEUED BREAKING CHANGES
 
-- The zenpixels 0.5 cohort replaces `PixelBuffer`, `PixelSlice` and
+- Use jxl-encoder 0.5.0 at `6618b8e3` to share the pixel 0.6 Orientation
+  and gain-map metadata contract across the zencodec and JPEG-lossy paths.
+
+- The zenpixels 0.6 cohort replaces `PixelBuffer`, `PixelSlice` and
   `PixelDescriptor` with `PixelBuf`, `PixelView` and `PixelFormat`.
   Whole-image and animation decode adopt native-aligned output storage
   directly. The output format describes the decoder's active color profile.

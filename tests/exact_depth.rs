@@ -97,29 +97,32 @@ fn lossless_deep_samples_do_not_inherit_a_coarser_grid() {
             .job()
             .encode(slice)
             .unwrap();
-        let native = zenjxl::decode_with_options(
-            encoded.data(),
-            None,
-            core::slice::from_ref(&descriptor),
-            Some(false),
-            None,
-        )
-        .unwrap();
+        // Lossless U16 can require 32-bit Modular buffers even at 16-bit sample depth.
+        let native = JxlDecoderConfig::new()
+            .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10)
+            .job()
+            .with_limits(
+                zencodec::ResourceLimits::none()
+                    .with_threading(zencodec::ThreadingPolicy::Sequential),
+            )
+            .decoder(
+                Cow::Borrowed(encoded.data()),
+                core::slice::from_ref(&descriptor),
+            )
+            .unwrap()
+            .decode()
+            .unwrap()
+            .into_buffer();
         assert_eq!(
-            native
-                .pixels
-                .as_view()
-                .to_contiguous_bytes()
-                .unwrap()
-                .as_ref(),
+            native.as_view().to_contiguous_bytes().unwrap().as_ref(),
             bytes.as_slice()
         );
-        let exact = native.pixels.attached_claims().depth.unwrap();
+        let exact = native.attached_claims().depth.unwrap();
         assert_eq!(exact.color_bits(), 16);
         if descriptor.layout().order().has_alpha_slot() {
             assert_eq!(exact.alpha_bits(), 1);
         }
-        assert!(holds_for(exact.color_bits(), &native.pixels.as_view()));
+        assert!(holds_for(exact.color_bits(), &native.as_view()));
     }
 }
 

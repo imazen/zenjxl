@@ -20,7 +20,7 @@
 #![cfg(feature = "decode")]
 
 use std::path::PathBuf;
-use zenjxl::probe;
+use zenjxl::{JxlCodestreamLevel, JxlError, JxlInfo, probe, probe_still_with_level};
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -30,11 +30,29 @@ fn fixture(name: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("missing committed fixture {}: {e}", path.display()))
 }
 
+fn probe_hdr_fixture(name: &str) -> JxlInfo {
+    let bytes = fixture(name);
+    for error in [
+        probe(&bytes).unwrap_err(),
+        probe_still_with_level(&bytes, JxlCodestreamLevel::Level5).unwrap_err(),
+    ] {
+        assert!(matches!(
+            error.error(),
+            JxlError::Decode(jxl::api::Error::LimitExceeded {
+                resource: "modular buffer bits",
+                actual: 32,
+                limit: 16,
+            })
+        ));
+    }
+    probe_still_with_level(&bytes, JxlCodestreamLevel::Level10).expect("probe cjxl HDR fixture")
+}
+
 /// A real `cjxl`-produced BT.2100-PQ file: the probe reports the encoded
 /// `intensity_target` (4000 nits) and a BT.2020 + PQ CICP.
 #[test]
 fn cjxl_pq_fixture_intensity_target_and_cicp() {
-    let info = probe(&fixture("hdr_pq_4000.jxl")).expect("probe cjxl PQ fixture");
+    let info = probe_hdr_fixture("hdr_pq_4000.jxl");
     assert_eq!(
         info.intensity_target, 4000.0,
         "cjxl --intensity_target=4000 must round-trip through the codestream"
@@ -49,7 +67,7 @@ fn cjxl_pq_fixture_intensity_target_and_cicp() {
 /// BT.2020 primaries.
 #[test]
 fn cjxl_hlg_fixture_intensity_target_and_cicp() {
-    let info = probe(&fixture("hdr_hlg_1000.jxl")).expect("probe cjxl HLG fixture");
+    let info = probe_hdr_fixture("hdr_hlg_1000.jxl");
     assert_eq!(info.intensity_target, 1000.0);
     let (cp, tc, mc, full) = info.cicp.expect("HLG fixture must carry CICP");
     assert_eq!(cp, 9, "BT.2020 primaries");

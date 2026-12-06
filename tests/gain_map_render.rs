@@ -121,6 +121,40 @@ fn components_surfaces_decoded_gain_map() {
     );
 }
 
+#[test]
+fn level10_primary_and_animation_options_leave_auxiliary_codestream_strict() {
+    let hdr = include_bytes!("fixtures/hdr_pq_4000.jxl");
+    assert_eq!(&hdr[45..49], b"jxlc");
+    let codestream = &hdr[49..];
+    assert_eq!(
+        u32::from_be_bytes(hdr[41..45].try_into().unwrap()) as usize,
+        codestream.len() + 8
+    );
+    assert!(zenjxl::is_bare_codestream(codestream));
+    let data = bundle(
+        &encode_codestream(16, 16, 3),
+        codestream.to_vec(),
+        &zenmeta::gainmap::IsoGainMapRecord::default(),
+    );
+    let error = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10)
+        .with_level10_animation(core::num::NonZeroU64::new(2).unwrap())
+        .job()
+        .with_gain_map_render(zencodec::gainmap::GainMapRender::Components)
+        .decoder(data.into(), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert!(matches!(
+        zencodec::find_cause::<zenjxl::JxlError>(&error),
+        Some(zenjxl::JxlError::Decode(jxl::api::Error::LimitExceeded {
+            resource: "modular buffer bits",
+            actual: 32,
+            limit: 16,
+        }))
+    ));
+}
+
 /// Without the `reconstruct-hdr` feature, ReconstructHdr downgrades to
 /// Components: zenjxl surfaces instead of applying, and the base stays
 /// labeled per its own descriptor.
@@ -182,7 +216,18 @@ fn render(
     mode: zencodec::gainmap::GainMapRender,
     hint: zencodec::OrientationHint,
 ) -> Result<zencodec::decode::DecodeOutput, whereat::At<zencodec::CodecError>> {
-    JxlDecoderConfig::new()
+    render_with_config(&JxlDecoderConfig::new(), data, mode, hint)
+}
+
+#[cfg(feature = "reconstruct-hdr")]
+fn render_with_config(
+    config: &JxlDecoderConfig,
+    data: &[u8],
+    mode: zencodec::gainmap::GainMapRender,
+    hint: zencodec::OrientationHint,
+) -> Result<zencodec::decode::DecodeOutput, whereat::At<zencodec::CodecError>> {
+    config
+        .clone()
         .job()
         .with_orientation(hint)
         .with_gain_map_render(mode)
@@ -228,7 +273,10 @@ fn reconstructs_mono_gain_using_all_three_iso_records() {
         ch.alternate_offset = alternate_offset;
     }
     let bytes = bundle(&base, gray_gain(2, 1, &[0, 255]), &params);
-    let components = render(&bytes, GainMapRender::Components, OrientationHint::Preserve).unwrap();
+    let config = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10);
+    let render = |mode, hint| render_with_config(&config, &bytes, mode, hint);
+    let components = render(GainMapRender::Components, OrientationHint::Preserve).unwrap();
     let gain = components
         .extras::<zencodec::decode::DecodedGainMap>()
         .unwrap();
@@ -238,7 +286,6 @@ fn reconstructs_mono_gain_using_all_three_iso_records() {
     ));
     assert_eq!(gain.pixels.as_view().row(0), &[0, 255]);
     let zero = render(
-        &bytes,
         GainMapRender::ReconstructHdr {
             target_headroom: Some(1.0),
         },
@@ -250,7 +297,6 @@ fn reconstructs_mono_gain_using_all_three_iso_records() {
         &[src[0], src[1], src[2], 1.0, src[3], src[4], src[5], 1.0],
     );
     let full = render(
-        &bytes,
         GainMapRender::ReconstructHdr {
             target_headroom: None,
         },
@@ -293,10 +339,12 @@ fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
     let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
     params.base_hdr_headroom = 2.0;
     let data = bundle(base.data(), gray_gain(2, 1, &[9, 239]), &params);
-    let base_only = render(&data, GainMapRender::BaseOnly, OrientationHint::Preserve).unwrap();
+    let config = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10);
+    let render = |mode, hint| render_with_config(&config, &data, mode, hint);
+    let base_only = render(GainMapRender::BaseOnly, OrientationHint::Preserve).unwrap();
     for target in [None, Some(4.0)] {
         let output = render(
-            &data,
             GainMapRender::ReconstructHdr {
                 target_headroom: target,
             },
@@ -330,7 +378,6 @@ fn hdr_base_passthrough_preserves_pq_and_refuses_lower_target() {
         );
     }
     let lower = render(
-        &data,
         GainMapRender::ReconstructHdr {
             target_headroom: Some(2.0),
         },
@@ -373,7 +420,10 @@ fn rgba_gain_preserves_alpha_and_registered_samples() {
     }
     let code = gray_gain(2, 2, &gain_codes);
     let data = bundle(&base, code.clone(), &params);
-    let components = render(&data, GainMapRender::Components, OrientationHint::Preserve).unwrap();
+    let config = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10);
+    let render = |mode, hint| render_with_config(&config, &data, mode, hint);
+    let components = render(GainMapRender::Components, OrientationHint::Preserve).unwrap();
     assert_f32_rows(&components, samples.as_flattened());
     let raw = components
         .extras::<zencodec::gainmap::GainMapSource>()
@@ -400,10 +450,10 @@ fn rgba_gain_preserves_alpha_and_registered_samples() {
     let mode = GainMapRender::ReconstructHdr {
         target_headroom: None,
     };
-    let stored = render(&data, mode, OrientationHint::Preserve).unwrap();
+    let stored = render(mode, OrientationHint::Preserve).unwrap();
     assert_f32_rows(&stored, expected.as_flattened());
     assert_eq!(stored.info().orientation, Orientation::Rotate90);
-    let upright = render(&data, mode, OrientationHint::Correct).unwrap();
+    let upright = render(mode, OrientationHint::Correct).unwrap();
     assert_f32_rows(
         &upright,
         [expected[2], expected[0], expected[3], expected[1]].as_flattened(),
@@ -465,11 +515,19 @@ fn measured_hdr_envelope_survives_native_encode() {
         ))
         .encode(full.pixels())
         .unwrap();
+    let config = JxlDecoderConfig::new()
+        .with_max_still_codestream_level(zenjxl::JxlCodestreamLevel::Level10);
+    let info = config.clone().job().probe(native.data()).unwrap();
     assert_eq!(
-        zenjxl::probe(native.data()).unwrap().intensity_target,
+        info.source_encoding_details()
+            .unwrap()
+            .codec_details::<zenjxl::JxlInfo>()
+            .unwrap()
+            .intensity_target,
         812.0
     );
-    let back = render(
+    let back = render_with_config(
+        &config,
         native.data(),
         GainMapRender::BaseOnly,
         OrientationHint::Preserve,
@@ -505,8 +563,9 @@ fn components_on_plain_jxl_is_clean() {
 #[cfg(feature = "reconstruct-hdr")]
 #[test]
 fn reconstructs_the_stored_gain_grid_before_correcting_orientation() {
+    use zencodec::errors::{ErrorCategory, LimitKind, ResourceError};
     use zencodec::gainmap::GainMapRender;
-    use zencodec::{Orientation, OrientationHint};
+    use zencodec::{Orientation, OrientationHint, ResourceLimits};
     use zenjxl::{GainMapBundle, append_gain_map_box};
     let initial = jhgm_fixture();
     let bundle: GainMapBundle = zenjxl::decode(&initial, None, &[])
@@ -521,20 +580,33 @@ fn reconstructs_the_stored_gain_grid_before_correcting_orientation() {
         .encode(&pixels)
         .unwrap();
     let bytes = append_gain_map_box(&base, &bundle.serialize()).unwrap();
-    let render = |hint| {
+    let job = |hint| {
         JxlDecoderConfig::new()
             .job()
             .with_orientation(hint)
             .with_gain_map_render(GainMapRender::ReconstructHdr {
                 target_headroom: None,
             })
-            .decoder(bytes.as_slice().into(), &[])
-            .unwrap()
-            .decode()
-            .unwrap()
     };
-    let stored = render(OrientationHint::Preserve).into_buffer();
-    let corrected = render(OrientationHint::Correct).into_buffer();
+    let decode = |job: zenjxl::JxlDecodeJob| job.decoder(bytes.as_slice().into(), &[])?.decode();
+    let stored = decode(job(OrientationHint::Preserve))
+        .unwrap()
+        .into_buffer();
+    let corrected_job = |width, height| {
+        job(OrientationHint::Correct).with_limits(
+            ResourceLimits::none()
+                .with_max_width(width)
+                .with_max_height(height),
+        )
+    };
+    let exact = corrected_job(9, 17);
+    let probe = exact.probe(&bytes).unwrap();
+    let output = exact.output_info(&bytes).unwrap();
+    assert_eq!((probe.width, probe.height), (9, 17));
+    assert_eq!((output.width, output.height), (9, 17));
+    assert_eq!(probe.orientation, Orientation::Identity);
+    assert_eq!(output.orientation_applied, Orientation::Transpose);
+    let corrected = decode(exact).unwrap().into_buffer();
     let expected =
         zenpixels_convert::orient::apply_orientation(&stored.as_view(), Orientation::Transpose)
             .unwrap();
@@ -545,6 +617,19 @@ fn reconstructs_the_stored_gain_grid_before_correcting_orientation() {
     );
     assert_eq!(corrected.hdr(), stored.hdr());
     assert_eq!(corrected.origin(), stored.origin());
+    for (width, height, kind) in [(8, 17, LimitKind::Width), (9, 16, LimitKind::Height)] {
+        let short = corrected_job(width, height);
+        for error in [
+            short.probe(&bytes).unwrap_err(),
+            short.output_info(&bytes).unwrap_err(),
+            decode(short).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.error().category(),
+                ErrorCategory::Resource(ResourceError::Limits(kind))
+            );
+        }
+    }
 }
 
 #[cfg(feature = "reconstruct-hdr")]
