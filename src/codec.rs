@@ -3142,6 +3142,10 @@ mod decoding {
                         zencodec::gainmap::GainMapRender::BaseOnly => {
                             crate::inventory::GainMapMode::Surface
                         }
+                        #[cfg(feature = "reconstruct-hdr")]
+                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. } => {
+                            crate::inventory::GainMapMode::Reconstruct
+                        }
                         _ => crate::inventory::GainMapMode::Components,
                     },
                     max_memory: self.limits.as_ref().and_then(|l| l.max_memory_bytes),

@@ -66,6 +66,7 @@ pub(crate) enum GainMapMode {
     Components,
     /// Native `ReconstructHdr` (feature `reconstruct-hdr`): the ISO 21496-1
     /// metadata must parse and the gain map is applied to the base.
+    #[cfg(feature = "reconstruct-hdr")]
     Reconstruct,
 }
 
@@ -874,7 +875,7 @@ impl Walker<'_> {
         mode: GainMapMode,
         bundle: &jxl::api::GainMapBundle,
     ) -> Option<String> {
-        if matches!(mode, GainMapMode::Components | GainMapMode::Reconstruct) {
+        if !matches!(mode, GainMapMode::Off | GainMapMode::Surface) {
             // `Components` decodes the gain-map codestream: probe its headers.
             match scan(&bundle.gain_map_codestream, self.cfg.max_memory, self.stop) {
                 Ok(ScanOut { end: Err(why), .. }) => {
@@ -888,7 +889,7 @@ impl Walker<'_> {
                 _ => {}
             }
         }
-        if matches!(mode, GainMapMode::Components | GainMapMode::Reconstruct)
+        if !matches!(mode, GainMapMode::Off | GainMapMode::Surface)
             && zenmeta::gainmap::parse_iso21496_metadata(
                 &bundle.metadata,
                 zenmeta::gainmap::Iso21496Format::JxlJhgm,

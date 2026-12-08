@@ -48,7 +48,7 @@ zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 [patch.crates-io]
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "a72ca72ad35ba484f686997c2c5df58eb8925e63" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "ec761de5d70d02d03c0daa874131c1fc71e15b02" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "61ae17d6badcb8d98612a4f8bee10a3c9f5a15d6" }
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "4a0673942a7f0535f9995be5830d648c567cbc2d" }
 butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }

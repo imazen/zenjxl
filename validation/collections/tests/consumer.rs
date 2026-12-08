@@ -122,7 +122,7 @@ fn replacement_releases_native_color_and_keeps_exact_independent_auxiliary_owner
         drop(opened);
         let color = image
             .with_pixels(|pixels| {
-                let stride = pixels.stride_bytes();
+                let stride = pixels.as_strided().expect("contiguous view").1;
                 let mut data = destination
                     .filled(stride * pixels.height() as usize / 4, 0xa5a5_a5a5u32)
                     .unwrap();
@@ -847,7 +847,9 @@ fn output_storage_follows_last_clone_across_registry_drop_and_new_operations() {
                 );
                 address.set(
                     image
-                        .with_pixels(|p| p.as_strided_bytes().as_ptr() as usize)
+                        .with_pixels(|p| {
+                            p.as_strided().expect("contiguous view").0.as_ptr() as usize
+                        })
                         .unwrap(),
                 );
                 assert_eq!(address.get() % core::mem::align_of::<f32>(), 0);
@@ -871,7 +873,7 @@ fn output_storage_follows_last_clone_across_registry_drop_and_new_operations() {
             assert_eq!(samples(&image), samples(&expected));
             assert_eq!(
                 image
-                    .with_pixels(|p| p.as_strided_bytes().as_ptr() as usize)
+                    .with_pixels(|p| p.as_strided().expect("contiguous view").0.as_ptr() as usize)
                     .unwrap(),
                 address.get()
             );
