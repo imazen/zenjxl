@@ -58,7 +58,16 @@ mod encoding {
     use alloc::string::ToString;
     use alloc::vec::Vec;
     use jxl_encoder::{AnimationFrame, AnimationParams, LosslessConfig, LossyConfig, PixelLayout};
-    use zencodec::encode::{EncodeCapabilities, EncodeOutput, EncodePolicy};
+    use zencodec::encode::{
+        DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
+        EffortSupport, EncodeCapabilities, EncodeDeclaration, EncodeOutput, EncodeParams,
+        EncodeParamsError, EncodePlan, EncodePolicy, InputRetention, OperatingPoint, OutputTiming,
+    };
+    use zencodec::estimate::ImageCharacteristics;
+
+    mod operating_point;
+    pub use operating_point::JxlCustomParams;
+    use operating_point::{native_decode_level, native_for_pixels};
     use zencodec::{Metadata, ResourceLimits, UnsupportedOperation};
     use zenpixels::{
         ChannelOrder, ColorSpace, HdrMetadata, PixelView, SampleLayout, SampleType, Transfer,
@@ -201,6 +210,28 @@ mod encoding {
         Lossless(LosslessConfig),
     }
 
+    impl JxlEncMode {
+        fn native_effort(&self) -> u8 {
+            match self {
+                Self::Lossy(config) => config.effort(),
+                Self::Lossless(config) => config.effort(),
+            }
+        }
+
+        fn for_pixels(&self, request: Option<Effort>, pixels: u64) -> Cow<'_, Self> {
+            let Some(request @ Effort::Adaptive(_)) = request else {
+                return Cow::Borrowed(self);
+            };
+            let lossless = matches!(self, Self::Lossless(_));
+            let effort = native_for_pixels(request, pixels, lossless)
+                .expect("adaptive effort always resolves to a native preset");
+            Cow::Owned(match self {
+                Self::Lossy(config) => Self::Lossy(config.clone().with_effort(effort)),
+                Self::Lossless(config) => Self::Lossless(config.clone().with_effort(effort)),
+            })
+        }
+    }
+
     // ── JxlEncoderConfig ────────────────────────────────────────────────
 
     /// Pre-serialized gain map data for embedding in the JXL container.
@@ -231,6 +262,13 @@ mod encoding {
         /// quality-to-distance calibration curve.
         distance_override: Option<f32>,
         effort: Option<i32>,
+        effort_request: Option<Effort>,
+        decode_request: Option<DecodeComplexity>,
+        faster_decoding: u8,
+        progress: jxl_encoder::ProgressiveMode,
+        epf_level: i8,
+        gaborish: Option<bool>,
+        alpha_quality: Option<f32>,
         lossless: bool,
         /// Enable noise synthesis in lossy mode.
         noise: bool,
@@ -247,6 +285,13 @@ mod encoding {
                 generic_quality: None,
                 distance_override: None,
                 effort: None,
+                effort_request: None,
+                decode_request: None,
+                faster_decoding: 0,
+                progress: jxl_encoder::ProgressiveMode::Single,
+                epf_level: -1,
+                gaborish: None,
+                alpha_quality: None,
                 lossless: false,
                 noise: false,
                 gain_map: None,
@@ -376,23 +421,47 @@ mod encoding {
                 .distance_override
                 .or_else(|| self.calibrated_quality.map(quality_to_distance))
                 .unwrap_or(1.0);
-            let mut cfg = LossyConfig::new(distance);
-            if let Some(e) = self.effort {
-                cfg = cfg.with_effort(e.clamp(1, 10) as u8);
+            let mut cfg = LossyConfig::new(distance)
+                .with_faster_decoding(self.faster_decoding)
+                .with_progressive(self.progress)
+                .with_epf_level(self.epf_level)
+                .with_noise(self.noise)
+                .with_alpha_distance(
+                    self.alpha_quality
+                        .map(quality_to_distance)
+                        .filter(|&distance| distance > 0.0),
+                );
+            if let Some(gaborish) = self.gaborish {
+                cfg = cfg.with_gaborish(gaborish);
             }
-            if self.noise {
-                cfg = cfg.with_noise(true);
+            if let Some(effort) = self.configured_native_effort() {
+                cfg = cfg.with_effort(effort);
             }
             self.mode = JxlEncMode::Lossy(cfg);
         }
 
-        /// Rebuild lossless mode from current effort state.
         fn rebuild_lossless(&mut self) {
-            let mut cfg = LosslessConfig::default();
-            if let Some(e) = self.effort {
-                cfg = cfg.with_effort(e.clamp(1, 10) as u8);
+            let mut cfg = LosslessConfig::default().with_faster_decoding(self.faster_decoding);
+            if let Some(effort) = self.configured_native_effort() {
+                cfg = cfg.with_effort(effort);
             }
             self.mode = JxlEncMode::Lossless(cfg);
+        }
+
+        fn configured_native_effort(&self) -> Option<u8> {
+            self.effort_request
+                .and_then(|request| {
+                    native_for_pixels(request, Effort::ADAPTIVE_REFERENCE_PIXELS, self.lossless)
+                })
+                .or(self.effort.map(|effort| effort as u8))
+        }
+
+        fn rebuild_mode(&mut self) {
+            if self.lossless {
+                self.rebuild_lossless();
+            } else {
+                self.rebuild_lossy();
+            }
         }
 
         fn set_generic_quality(mut self, quality: f32) -> Self {
@@ -567,15 +636,115 @@ mod encoding {
 
         fn with_generic_effort(mut self, effort: i32) -> Self {
             self.effort = Some(effort.clamp(1, 10));
-            match self.lossless {
-                true => self.rebuild_lossless(),
-                false => self.rebuild_lossy(),
-            }
+            self.effort_request = None;
+            self.rebuild_mode();
             self
         }
 
         fn generic_effort(&self) -> Option<i32> {
-            self.effort
+            match self.effort_request {
+                Some(Effort::Adaptive(_)) => None,
+                Some(_) => self.configured_native_effort().map(i32::from),
+                None => self.effort,
+            }
+        }
+
+        fn try_with_effort(mut self, effort: Effort) -> Result<Self, EffortError> {
+            self.check_effort(effort)?;
+            self.effort = None;
+            self.effort_request = Some(effort);
+            self.rebuild_mode();
+            Ok(self)
+        }
+
+        fn check_effort(&self, effort: Effort) -> Result<(), EffortError> {
+            self.check_native_effort(effort)
+        }
+
+        fn effort(&self) -> Option<Effort> {
+            self.effort_request
+                .or(self.effort.map(Effort::CodecSpecific))
+        }
+
+        fn supported_efforts(&self) -> EffortSupport {
+            self.effort_support()
+        }
+
+        fn try_with_decode_complexity(
+            mut self,
+            complexity: DecodeComplexity,
+        ) -> Result<Self, DecodeComplexityError> {
+            self.faster_decoding = native_decode_level(complexity)?;
+            self.decode_request = Some(complexity);
+            self.rebuild_mode();
+            Ok(self)
+        }
+
+        fn check_decode_complexity(
+            &self,
+            complexity: DecodeComplexity,
+        ) -> Result<(), DecodeComplexityError> {
+            native_decode_level(complexity).map(|_| ())
+        }
+
+        fn decode_complexity(&self) -> Option<DecodeComplexity> {
+            self.decode_request
+        }
+
+        fn supported_decode_complexities(&self) -> Cow<'static, [DecodeComplexityOption]> {
+            self.decode_options()
+        }
+
+        fn with_alpha_quality(mut self, quality: f32) -> Self {
+            if !self.lossless && quality.is_finite() && (0.0..=100.0).contains(&quality) {
+                self.alpha_quality = Some(quality);
+                self.rebuild_lossy();
+            }
+            self
+        }
+
+        fn alpha_quality(&self) -> Option<f32> {
+            if self.lossless {
+                None
+            } else {
+                self.alpha_quality
+            }
+        }
+
+        fn try_with_params(self, params: &EncodeParams) -> Result<Self, EncodeParamsError> {
+            self.apply_params(params, &mut Vec::new())
+        }
+
+        fn try_resolve_operating_point(
+            &self,
+            image: &ImageCharacteristics,
+        ) -> Result<OperatingPoint, EncodeParamsError> {
+            Ok(self.operating_point(image))
+        }
+
+        fn try_resolve_operating_point_with(
+            &self,
+            params: &EncodeParams,
+            image: &ImageCharacteristics,
+        ) -> Result<OperatingPoint, EncodeParamsError> {
+            let mut adjustments = Vec::new();
+            let configured = self.clone().apply_params(params, &mut adjustments)?;
+            let mut point = configured.operating_point(image);
+            adjustments.extend_from_slice(point.adjustments());
+            point = point.with_adjustments(adjustments);
+            if let Some(request) = params.fidelity() {
+                point = point.with_requested_fidelity(request);
+            }
+            if let Some(request) = params
+                .effort()
+                .or(params.generic_effort().map(Effort::CodecSpecific))
+            {
+                point = point.with_requested_effort(request);
+            }
+            if let Some(request) = params.decode_complexity() {
+                point = point.with_requested_decode_complexity(request);
+            }
+            Ok(point)
         }
 
         /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively
@@ -637,10 +806,14 @@ mod encoding {
             // `LossyConfig`/`LosslessConfig` the encode consumes (rebuilt by
             // every setter, so it already reflects quality→distance
             // calibration, effort clamping, and upstream defaults).
-            let (is_lossless, effort) = match &self.mode {
-                JxlEncMode::Lossy(c) => (false, c.effort()),
-                JxlEncMode::Lossless(c) => (true, c.effort()),
-            };
+            let pixels = image
+                .pixels()
+                .saturating_mul(u64::from(image.frame_count()));
+            let effort = self
+                .mode
+                .for_pixels(self.effort_request, pixels)
+                .native_effort();
+            let is_lossless = self.lossless;
             let descriptor = image.pixel_format();
             let input_bpp = descriptor.layout().bytes_per_pixel() as u8;
             let has_alpha = descriptor.layout().order().has_alpha_slot();
@@ -692,6 +865,46 @@ mod encoding {
         loop_count: Option<u32>,
     }
 
+    impl JxlEncodeJob {
+        fn row_plan(&self, declaration: &EncodeDeclaration) -> Result<EncodePlan, At<JxlError>> {
+            if let Some(pulse) = &self.pulse {
+                pulse
+                    .check()
+                    .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+            }
+            declaration
+                .validate_format()
+                .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
+            declaration
+                .validate_exact_depth()
+                .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
+            let width = declaration.width;
+            let height = declaration.height;
+            let format = &declaration.pixel_format;
+            if width == 0 || height == 0 {
+                return Err(whereat::at!(JxlError::InvalidInput("empty canvas".into())));
+            }
+            if format.layout().sample() != SampleType::U8
+                || !matches!(
+                    format.layout().order(),
+                    ChannelOrder::Rgbx | ChannelOrder::Bgrx
+                )
+            {
+                JxlEncoder::descriptor_to_layout(format)?;
+            }
+            if let Some(limits) = &self.limits {
+                limits
+                    .check_dimensions(width, height)
+                    .map_err(|e| whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind())))?;
+            }
+            let plan =
+                EncodePlan::rows(OutputTiming::AT_FINISH).with_retention(InputRetention::FullFrame);
+            plan.validate(declaration)
+                .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
+            Ok(plan)
+        }
+    }
+
     impl zencodec::encode::EncodeJob for JxlEncodeJob {
         type Error = At<zencodec::CodecError>;
         type Enc = JxlEncoder;
@@ -739,6 +952,7 @@ mod encoding {
             let mode = apply_threads(&self.config.mode, &self.limits);
             Ok(JxlEncoder {
                 mode,
+                effort_request: self.config.effort_request,
                 metadata: self.metadata,
                 policy: self.policy,
                 limits: self.limits,
@@ -750,49 +964,33 @@ mod encoding {
             })
         }
 
+        fn plan_encode(
+            &self,
+            declaration: &EncodeDeclaration,
+        ) -> Result<EncodePlan, zencodec::encode::BoxedError> {
+            self.row_plan(declaration)
+                .map_err(|err| alloc::boxed::Box::new(zencodec::CodecError::of(err)) as _)
+        }
+
         fn row_encoder(
             self,
-            declaration: &zencodec::encode::EncodeDeclaration,
+            declaration: &EncodeDeclaration,
         ) -> Result<JxlRowEncoder, At<zencodec::CodecError>> {
+            let plan = self
+                .row_plan(declaration)
+                .map_err(zencodec::CodecError::of)?;
             let mut encoder = zencodec::encode::EncodeJob::encoder(self)?;
-            (|| -> Result<JxlRowEncoder, At<JxlError>> {
-                encoder.check_row_control()?;
-                declaration
-                    .validate_format()
-                    .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
-                declaration
-                    .validate_exact_depth()
-                    .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
-                let width = declaration.width;
-                let height = declaration.height;
-                let descriptor = &declaration.pixel_format;
-                if width == 0 || height == 0 {
-                    return Err(whereat::at!(JxlError::InvalidInput("empty canvas".into())));
-                }
-                if descriptor.layout().sample() != SampleType::U8
-                    || !matches!(
-                        descriptor.layout().order(),
-                        ChannelOrder::Rgbx | ChannelOrder::Bgrx
-                    )
-                {
-                    JxlEncoder::descriptor_to_layout(descriptor)?;
-                }
-                encoder.check_limits(width, height)?;
-                encoder.pixels_color = Some(descriptor.color().clone());
-                if let Some(pm) = &declaration.pixel_metadata {
-                    encoder.pixels_origin = pm.origin.clone();
-                    encoder.pixels_hdr = pm.hdr;
-                }
-                Ok(JxlRowEncoder {
-                    encoder,
-                    plan: zencodec::encode::EncodePlan::rows(
-                        zencodec::encode::OutputTiming::AT_FINISH,
-                    ),
-                    declaration: (width, height, descriptor.clone()),
-                    stream: StreamState::Empty,
-                })
-            })()
-            .map_err(zencodec::CodecError::of)
+            encoder.pixels_color = Some(declaration.pixel_format.color().clone());
+            if let Some(metadata) = &declaration.pixel_metadata {
+                encoder.pixels_origin = metadata.origin.clone();
+                encoder.pixels_hdr = metadata.hdr.clone();
+            }
+            Ok(JxlRowEncoder {
+                encoder,
+                plan,
+                declaration: declaration.clone(),
+                stream: StreamState::Empty,
+            })
         }
 
         fn animation_frame_encoder(
@@ -801,8 +999,10 @@ mod encoding {
             let mode = apply_threads(&self.config.mode, &self.limits);
             Ok(JxlAnimationFrameEncoder::from_job(
                 mode,
+                self.config.effort_request,
                 self.metadata.as_ref(),
                 self.limits,
+                self.pulse,
                 self.loop_count,
                 self.config.gain_map.clone(),
             ))
@@ -832,6 +1032,7 @@ mod encoding {
     /// which returns a [`JxlRowEncoder`].
     pub struct JxlEncoder {
         mode: JxlEncMode,
+        effort_request: Option<Effort>,
         metadata: Option<Metadata>,
         policy: EncodePolicy,
         limits: Option<ResourceLimits>,
@@ -849,7 +1050,7 @@ mod encoding {
     pub struct JxlRowEncoder {
         encoder: JxlEncoder,
         plan: zencodec::encode::EncodePlan,
-        declaration: (u32, u32, PixelFormat),
+        declaration: EncodeDeclaration,
         stream: StreamState,
     }
 
@@ -892,6 +1093,29 @@ mod encoding {
                     UnsupportedOperation::PixelFormat,
                 ))),
             }
+        }
+    }
+
+    fn default_pixel_color(gray: bool, floating_point: bool) -> ColorSpace {
+        let color = if gray {
+            ColorSpace::GRAY_SRGB
+        } else {
+            ColorSpace::SRGB
+        };
+        color.with_transfer(if floating_point {
+            Transfer::Linear
+        } else {
+            Transfer::Srgb
+        })
+    }
+
+    fn strip_diffuse_white(color: &mut ColorSpace) {
+        if let ColorSpace::Rgb { diffuse_white, .. }
+        | ColorSpace::RgbCustom { diffuse_white, .. }
+        | ColorSpace::Gray { diffuse_white, .. } = color
+        {
+            // The luminance envelope belongs to HDR metadata.
+            *diffuse_white = None;
         }
     }
 
@@ -950,17 +1174,7 @@ mod encoding {
             let mut source = SourceColor::default().with_channel_count(channel_count);
             let metadata_icc = self.metadata.as_ref().and_then(|m| m.icc_profile.as_ref());
             let metadata_cicp = self.metadata.as_ref().and_then(|m| m.cicp);
-            let default_transfer = if layout.is_f32() {
-                Transfer::Linear
-            } else {
-                Transfer::Srgb
-            };
-            let fallback = if gray {
-                ColorSpace::GRAY_SRGB
-            } else {
-                ColorSpace::SRGB
-            };
-            let fallback = fallback.with_transfer(default_transfer);
+            let fallback = default_pixel_color(gray, layout.is_f32());
             let mut color = self.pixels_color.clone().unwrap_or(fallback.clone());
             if let Some(icc) = metadata_icc {
                 source = source.with_icc_profile(icc.clone());
@@ -994,14 +1208,7 @@ mod encoding {
             } else if let ColorSpace::Icc { profile, .. } = &color {
                 source = source.with_icc_profile(profile.clone());
             }
-            if let ColorSpace::Rgb { diffuse_white, .. }
-            | ColorSpace::RgbCustom { diffuse_white, .. }
-            | ColorSpace::Gray { diffuse_white, .. } = &mut color
-            {
-                // The luminance envelope belongs to the HDR metadata, not to the
-                // CICP tuple used by the codestream color encoding.
-                *diffuse_white = None;
-            }
+            strip_diffuse_white(&mut color);
             if source.cicp.is_none() {
                 source.cicp = color.to_cicp_lossy();
             }
@@ -1169,14 +1376,17 @@ mod encoding {
                 JxlColorCarrier::Icc(icc) => Some(icc.as_ref()),
                 _ => None,
             };
-            let hdr = self.metadata.as_ref().map_or(self.pixels_hdr, |meta| {
-                HdrMetadata::new(
-                    meta.content_light_level
-                        .or(self.pixels_hdr.content_light_level),
-                    meta.mastering_display.or(self.pixels_hdr.mastering),
-                )
-            });
-            let (hdr_bytes, hdr_len) = crate::hdr::encode(hdr).ok_or_else(|| {
+            let hdr = self.metadata.as_ref().map_or_else(
+                || self.pixels_hdr.clone(),
+                |meta| {
+                    HdrMetadata::new(
+                        meta.content_light_level
+                            .or(self.pixels_hdr.content_light_level),
+                        meta.mastering_display.or(self.pixels_hdr.mastering),
+                    )
+                },
+            );
+            let (hdr_bytes, hdr_len) = crate::hdr::encode(hdr.clone()).ok_or_else(|| {
                 whereat::at!(JxlError::InvalidInput(
                     "HDR mastering display is outside the hCdR grid".into()
                 ))
@@ -1212,7 +1422,8 @@ mod encoding {
                 req.encode(data).map_err_at(JxlError::Encode)
             };
 
-            match &self.mode {
+            let pixels = u64::from(width) * u64::from(height);
+            match self.mode.for_pixels(self.effort_request, pixels).as_ref() {
                 JxlEncMode::Lossy(cfg) => encode(cfg.encode_request(width, height, layout)),
                 JxlEncMode::Lossless(cfg) => encode(cfg.encode_request(width, height, layout)),
             }
@@ -1339,8 +1550,10 @@ mod encoding {
                 let total = previous.checked_add(num_rows).ok_or_else(|| {
                     whereat::at!(JxlError::InvalidInput("row count overflow".into()))
                 })?;
-                let (declared_width, height, descriptor) = &self.declaration;
-                if width != *declared_width || total > *height || descriptor != desc {
+                if width != self.declaration.width
+                    || total > self.declaration.height
+                    || &self.declaration.pixel_format != desc
+                {
                     return Err(whereat::at!(JxlError::InvalidInput(
                         "rows differ from declared canvas".into()
                     )));
@@ -1356,6 +1569,16 @@ mod encoding {
                     limits.check_memory(bytes).map_err(|e| {
                         whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
                     })?;
+                }
+
+                if let Some(exact) = self.declaration.exact_depth
+                    && !exact
+                        .holds_for(&rows)
+                        .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?
+                {
+                    return Err(whereat::at!(JxlError::InvalidInput(
+                        "samples contradict the declared exact depth".into()
+                    )));
                 }
 
                 // Rgbx8 / Bgrx8: strip padding byte and coerce to Rgb8 in the
@@ -1443,8 +1666,7 @@ mod encoding {
                     )));
                 };
 
-                let (_, height, _) = &self.declaration;
-                if rows_pushed != *height {
+                if rows_pushed != self.declaration.height {
                     return Err(whereat::at!(JxlError::InvalidInput(
                         "incomplete declared canvas".into()
                     )));
@@ -1490,8 +1712,11 @@ mod encoding {
     /// Single-frame encoding supports ICC via `EncodeRequest::with_metadata`.
     pub struct JxlAnimationFrameEncoder {
         mode: JxlEncMode,
+        effort_request: Option<Effort>,
         anim_meta: Option<OwnedAnimMeta>,
         limits: Option<ResourceLimits>,
+        pulse: Option<zencodec::SharedPulse>,
+        declaration: Option<(u32, u32, PixelFormat, Option<u32>)>,
         loop_count: Option<u32>,
         /// Duration per frame in ticks of `clock`.
         frames: Vec<u32>,
@@ -1519,6 +1744,22 @@ mod encoding {
                 if let Some(stop) = stop {
                     stop.check()
                         .map_err(|e| whereat::at!(JxlError::Cancelled(e)))?;
+                }
+
+                if let Some(pulse) = &self.pulse {
+                    pulse
+                        .check()
+                        .map_err(|e| whereat::at!(JxlError::Cancelled(e)))?;
+                }
+                if let Some((width, height, format, count)) = &self.declaration
+                    && (pixels.width() != *width
+                        || pixels.height() != *height
+                        || pixels.format() != format
+                        || count.is_some_and(|n| self.frames.len() >= n as usize))
+                {
+                    return Err(whereat::at!(JxlError::InvalidInput(
+                        "frame differs from the animation declaration".into()
+                    )));
                 }
 
                 let desc = pixels.format();
@@ -1613,8 +1854,10 @@ mod encoding {
         /// Create from job state, copying metadata we need for container wrapping.
         fn from_job(
             mode: JxlEncMode,
+            effort_request: Option<Effort>,
             metadata: Option<&Metadata>,
             limits: Option<ResourceLimits>,
+            pulse: Option<zencodec::SharedPulse>,
             loop_count: Option<u32>,
             gain_map: Option<Arc<GainMapData>>,
         ) -> Self {
@@ -1635,8 +1878,11 @@ mod encoding {
 
             Self {
                 mode,
+                effort_request,
                 anim_meta,
                 limits,
+                pulse,
+                declaration: None,
                 loop_count,
                 frames: Vec::new(),
                 clock: 1,
@@ -1693,6 +1939,51 @@ mod encoding {
 
         fn reject(op: UnsupportedOperation) -> At<zencodec::CodecError> {
             JxlError::from(op).into()
+        }
+
+        fn begin(
+            &mut self,
+            width: u32,
+            height: u32,
+            format: PixelFormat,
+            frame_count: Option<u32>,
+        ) -> Result<zencodec::encode::AnimationOutputTiming, Self::Error> {
+            (|| -> Result<_, At<JxlError>> {
+                if let Some(pulse) = &self.pulse {
+                    pulse
+                        .check()
+                        .map_err(|e| whereat::at!(JxlError::Cancelled(e)))?;
+                }
+                if self.declaration.is_some() || !self.frames.is_empty() {
+                    return Err(whereat::at!(JxlError::InvalidState(
+                        "animation already started".into()
+                    )));
+                }
+                if width == 0 || height == 0 || frame_count == Some(0) {
+                    return Err(whereat::at!(JxlError::InvalidInput(
+                        "empty animation".into()
+                    )));
+                }
+                if format.layout().sample() != SampleType::U8
+                    || !matches!(
+                        format.layout().order(),
+                        ChannelOrder::Rgbx | ChannelOrder::Bgrx
+                    )
+                {
+                    JxlEncoder::descriptor_to_layout(&format)?;
+                }
+                if let Some(limits) = &self.limits {
+                    limits
+                        .check_dimensions(width, height)
+                        .and_then(|()| limits.check_frames(frame_count.unwrap_or(1)))
+                        .map_err(|e| {
+                            whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
+                        })?;
+                }
+                self.declaration = Some((width, height, format, frame_count));
+                Ok(zencodec::encode::AnimationOutputTiming::AT_FINISH)
+            })()
+            .map_err(zencodec::CodecError::of)
         }
 
         fn push_frame(
@@ -1753,6 +2044,19 @@ mod encoding {
                         .map_err(|e| whereat::at!(JxlError::Cancelled(e)))?;
                 }
 
+                if let Some(pulse) = &self.pulse {
+                    pulse
+                        .check()
+                        .map_err(|e| whereat::at!(JxlError::Cancelled(e)))?;
+                }
+                if let Some((_, _, _, Some(count))) = &self.declaration
+                    && self.frames.len() != *count as usize
+                {
+                    return Err(whereat::at!(JxlError::InvalidInput(
+                        "animation frame count differs from the declaration".into()
+                    )));
+                }
+
                 // Calling `finish()` before any frames were pushed is an
                 // out-of-sequence call, not a bad parameter value.
                 let layout = self.layout.ok_or_else(|| {
@@ -1794,7 +2098,10 @@ mod encoding {
                 // one shared budget; without it the core's path-aware default
                 // cap applies.
                 let jxl_limits = to_jxl_encode_limits(&self.limits);
-                let encoded = match (&self.mode, &jxl_limits) {
+                let pixels = (u64::from(self.width) * u64::from(self.height))
+                    .saturating_mul(self.frames.len() as u64);
+                let mode = self.mode.for_pixels(self.effort_request, pixels);
+                let encoded = match (mode.as_ref(), &jxl_limits) {
                     (JxlEncMode::Lossy(cfg), Some(lim)) => cfg
                         .encode_animation_with_limits(
                             self.width,
@@ -2068,16 +2375,26 @@ mod decoding {
             })
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
 
-        let dual = zenpixels::ImageView::with_gain_map(
-            base.as_view()
-                .with_orientation(zenpixels::Orientation::Identity),
-            gm_pixels
-                .as_view()
-                .with_orientation(zenpixels::Orientation::Identity),
-            params,
-            None,
-        )
-        .map_err(|e| {
+        let base_view = base
+            .as_view()
+            .with_orientation(zenpixels::Orientation::Identity);
+        let gm_view = gm_pixels
+            .as_view()
+            .with_orientation(zenpixels::Orientation::Identity);
+        let registration = if base_view.size() == gm_view.size() {
+            zenpixels::GridRegistration::CoSited
+        } else {
+            zenpixels::GridRegistration::Proportional
+        };
+        let groups = [zenpixels::PlaneGroupView::new(
+            zenpixels::GroupRole::GainMap {
+                metadata: params.clone(),
+                alternate_color: None,
+            },
+            registration,
+            gm_view,
+        )];
+        let dual = zenpixels::ImageView::with_groups(base_view, &groups).map_err(|e| {
             whereat::at!(JxlError::InvalidInput(alloc::format!(
                 "ReconstructHdr: invalid dual-layer gain-map view: {e}"
             )))
@@ -2825,10 +3142,6 @@ mod decoding {
                         zencodec::gainmap::GainMapRender::BaseOnly => {
                             crate::inventory::GainMapMode::Surface
                         }
-                        #[cfg(feature = "reconstruct-hdr")]
-                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. } => {
-                            crate::inventory::GainMapMode::Reconstruct
-                        }
                         _ => crate::inventory::GainMapMode::Components,
                     },
                     max_memory: self.limits.as_ref().and_then(|l| l.max_memory_bytes),
@@ -3546,7 +3859,7 @@ mod decoding {
                     let pixel_buf =
                         adopt_pixels(buf, width_u32, height_u32, bytes_per_row, spec.clone())?
                             .with_origin(origin.clone())
-                            .with_hdr(hdr);
+                            .with_hdr(hdr.clone());
                     frames.push_back(OwnedAnimationFrame::with_duration(
                         pixel_buf,
                         duration,
@@ -3687,8 +4000,8 @@ mod decoding {
 
 #[cfg(feature = "encode")]
 pub use encoding::{
-    GainMapData, JxlAnimationFrameEncoder, JxlEncodeJob, JxlEncoder, JxlEncoderConfig,
-    JxlRowEncoder,
+    GainMapData, JxlAnimationFrameEncoder, JxlCustomParams, JxlEncodeJob, JxlEncoder,
+    JxlEncoderConfig, JxlRowEncoder,
 };
 
 #[cfg(all(feature = "encode", feature = "__expert"))]

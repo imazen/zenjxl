@@ -136,6 +136,22 @@ level it would in a JPEG encoder. Convenience wrappers
 (`encode_rgb8`/`encode_rgba8`/…) exist for the [`imgref`](https://docs.rs/imgref)
 `ImgRef<rgb::Rgb<u8>>` pixel types if you already hold those.
 
+### Shared encode parameters
+
+With the `zencodec` feature, use `EncodeParams` with `JxlEncoderConfig` or
+`CodecSet`. Checked effort accepts native presets, normalized fixed effort,
+and adaptive effort based on canvas pixels and frame count. Modular and
+VarDCT both support four standard decode choices, mapped to native
+`faster_decoding` tiers 0, 1, 2, and 4. `JxlCustomParams` also exposes native
+tier 3, distance, coding mode, progressive passes, EPF, gaborish, and noise.
+
+`try_resolve_operating_point_with` resolves settings without encoding.
+`OperatingPoint::apply_to_params` replays the resolved settings against the
+same encoder template. Decode cost is a rough single-threaded RGB8 estimate
+relative to baseline JPEG. File-size ratios are available at the measured
+default effort and tool settings. Row jobs buffer the frame and emit bytes
+on completion.
+
 ## Features
 
 **Decode** -- `probe()` returns `JxlInfo` with dimensions, bit depth, ICC profile, CICP signaling, EXIF orientation, raw EXIF/XMP bytes, extra channel metadata, HDR tone mapping fields, preview size, and gain map bundles. `decode()` returns a `PixelBuf` with automatic format negotiation. `decode_with_parallel()` enables multithreaded decoding; `decode_with_options()` adds cancellation via `enough::Stop`.

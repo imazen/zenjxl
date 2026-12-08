@@ -1209,7 +1209,7 @@ pub(crate) fn decode_with_still_admission(
 
     let mut pixels = adopt_pixels(buf, width_u32, height_u32, bytes_per_row, spec)?
         .with_origin(origin)
-        .with_hdr(hdr);
+        .with_hdr(hdr.clone());
     measure_integer_depth(&mut pixels);
 
     if let Some(stop) = stop {
