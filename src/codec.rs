@@ -23,20 +23,20 @@ use zencodec::ImageFormat;
 use zenpixels::PixelFormat;
 
 #[cfg(any(feature = "encode", feature = "decode"))]
-const GRAY_SRGB_ALPHA: zenpixels::ColorSpace = zenpixels::ColorSpace::Gray {
-    transfer: zenpixels::Transfer::Srgb,
-    range: zenpixels::SignalRange::Full,
-    alpha: zenpixels::AlphaMode::Straight,
-    diffuse_white: None,
-};
+const GRAY_SRGB_ALPHA: zenpixels::ColorSpace = zenpixels::ColorSpace::gray(
+    zenpixels::Transfer::Srgb,
+    zenpixels::SignalRange::Full,
+    zenpixels::AlphaMode::Straight,
+    None,
+);
 
 #[cfg(any(feature = "encode", feature = "decode"))]
-const GRAY_LINEAR_ALPHA: zenpixels::ColorSpace = zenpixels::ColorSpace::Gray {
-    transfer: zenpixels::Transfer::Linear,
-    range: zenpixels::SignalRange::Full,
-    alpha: zenpixels::AlphaMode::Straight,
-    diffuse_white: None,
-};
+const GRAY_LINEAR_ALPHA: zenpixels::ColorSpace = zenpixels::ColorSpace::gray(
+    zenpixels::Transfer::Linear,
+    zenpixels::SignalRange::Full,
+    zenpixels::AlphaMode::Straight,
+    None,
+);
 
 #[cfg(any(feature = "encode", feature = "decode"))]
 use crate::error::JxlError;
@@ -2369,10 +2369,10 @@ mod decoding {
         };
         // Gain-map groups require numeric `ColorSpace::Untagged` on the map layer.
         let gm_pixels = gm_pixels
-            .relabel_color(zenpixels::ColorSpace::Untagged {
-                total_channels: channels,
-                alpha: zenpixels::AlphaMode::None,
-            })
+            .relabel_color(zenpixels::ColorSpace::untagged(
+                channels,
+                zenpixels::AlphaMode::None,
+            ))
             .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
 
         let base_view = base
@@ -2387,10 +2387,7 @@ mod decoding {
             zenpixels::GridRegistration::Proportional
         };
         let groups = [zenpixels::PlaneGroupView::new(
-            zenpixels::GroupRole::GainMap {
-                metadata: params.clone(),
-                alternate_color: None,
-            },
+            zenpixels::GroupRole::gain_map(params.clone(), None),
             registration,
             gm_view,
         )];
@@ -2438,22 +2435,22 @@ mod decoding {
             zenpixels::ColorSpace::Rgb { primaries, .. }
                 if *primaries != zenpixels::Primaries::Unknown =>
             {
-                zenpixels::ColorSpace::Rgb {
-                    primaries: *primaries,
-                    transfer: zenpixels::Transfer::Linear,
-                    range: zenpixels::SignalRange::Full,
-                    alpha: dst_alpha,
-                    diffuse_white: Some(white),
-                }
+                zenpixels::ColorSpace::rgb(
+                    *primaries,
+                    zenpixels::Transfer::Linear,
+                    zenpixels::SignalRange::Full,
+                    dst_alpha,
+                    Some(white),
+                )
             }
             zenpixels::ColorSpace::RgbCustom { primaries, .. } => {
-                zenpixels::ColorSpace::RgbCustom {
-                    primaries: primaries.clone(),
-                    transfer: zenpixels::Transfer::Linear,
-                    range: zenpixels::SignalRange::Full,
-                    alpha: dst_alpha,
-                    diffuse_white: Some(white),
-                }
+                zenpixels::ColorSpace::rgb_custom_arc(
+                    primaries.clone(),
+                    zenpixels::Transfer::Linear,
+                    zenpixels::SignalRange::Full,
+                    dst_alpha,
+                    Some(white),
+                )
             }
             _ => {
                 let probe = GainMapApplier::for_view(&dual, &config).map_err(map_convert_err)?;
@@ -3501,10 +3498,10 @@ mod decoding {
                         gm_info.bit_depth = gm_result.info.bit_depth.unwrap_or(8);
                         let gain_pixels = gm_result
                             .pixels
-                            .relabel_color(zenpixels::ColorSpace::Untagged {
-                                total_channels: channels,
-                                alpha: zenpixels::AlphaMode::None,
-                            })
+                            .relabel_color(zenpixels::ColorSpace::untagged(
+                                channels,
+                                zenpixels::AlphaMode::None,
+                            ))
                             .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
                         let gain = zencodec::decode::DecodedGainMap::try_new(gain_pixels, gm_info)
                             .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;

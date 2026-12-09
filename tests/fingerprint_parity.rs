@@ -134,12 +134,12 @@ fn configured_input_color_and_gain_map_contribute_to_the_key() {
     let tagged = |profile: &[u8]| {
         PixelFormat::new(
             SampleLayout::RGB8,
-            ColorSpace::Icc {
-                profile: profile.into(),
-                color_channels: 3,
-                alpha: AlphaMode::None,
-                intent: RenderingIntent::RelativeColorimetric,
-            },
+            ColorSpace::icc(
+                profile.into(),
+                3,
+                AlphaMode::None,
+                RenderingIntent::RelativeColorimetric,
+            ),
         )
         .unwrap()
     };

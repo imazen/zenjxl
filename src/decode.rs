@@ -1308,13 +1308,7 @@ fn output_rgb_space(
         }
         None => Primaries::Unknown,
     };
-    ColorSpace::Rgb {
-        primaries,
-        transfer,
-        range: SignalRange::Full,
-        alpha,
-        diffuse_white: None,
-    }
+    ColorSpace::rgb(primaries, transfer, SignalRange::Full, alpha, None)
 }
 
 pub(crate) fn output_spec(
@@ -1329,20 +1323,15 @@ pub(crate) fn output_spec(
         AlphaMode::None
     };
     let color = match profile {
-        JxlColorProfile::Icc(icc) if order.is_cmyk_family() => ColorSpace::Cmyk {
-            inverted: true,
-            icc: Some(alloc::sync::Arc::from(icc.as_slice())),
-            alpha,
-        },
+        JxlColorProfile::Icc(icc) if order.is_cmyk_family() => {
+            ColorSpace::cmyk(true, alpha, Some(alloc::sync::Arc::from(icc.as_slice())))
+        }
         JxlColorProfile::Icc(icc) => ColorSpace::from_icc(
             alloc::sync::Arc::from(icc.as_slice()),
             alpha,
             RenderingIntent::RelativeColorimetric,
         )
-        .unwrap_or(ColorSpace::Untagged {
-            total_channels: order.channels() as u8,
-            alpha,
-        }),
+        .unwrap_or(ColorSpace::untagged(order.channels() as u8, alpha)),
         JxlColorProfile::Simple(encoding) => {
             let (chromaticities, transfer) = match encoding {
                 JxlColorEncoding::RgbColorSpace {
@@ -1365,25 +1354,14 @@ pub(crate) fn output_spec(
                 JxlColorEncoding::XYB { .. } => (None, Transfer::Unknown),
             };
             if order.is_gray_family() {
-                ColorSpace::Gray {
-                    transfer,
-                    range: SignalRange::Full,
-                    alpha,
-                    diffuse_white: None,
-                }
+                ColorSpace::gray(transfer, SignalRange::Full, alpha, None)
             } else {
                 output_rgb_space(chromaticities, transfer, alpha)
             }
         }
     };
     PixelFormat::new(layout, color).unwrap_or_else(|_| {
-        PixelFormat::new_const(
-            layout,
-            ColorSpace::Untagged {
-                total_channels: order.channels() as u8,
-                alpha,
-            },
-        )
+        PixelFormat::new_const(layout, ColorSpace::untagged(order.channels() as u8, alpha))
     })
 }
 
