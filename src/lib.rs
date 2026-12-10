@@ -1,7 +1,32 @@
-//! JPEG XL encoding and decoding with zencodec trait integration.
+//! JPEG XL encoding and decoding in pure Rust, with zencodec trait integration.
 //!
-//! Wraps `jxl` (jxl-rs) for decoding and `jxl-encoder` for encoding.
-//! Both are feature-gated (`decode` and `encode` respectively).
+//! Decoding uses [zenjxl-decoder](https://docs.rs/zenjxl-decoder) and encoding uses
+//! [jxl-encoder](https://docs.rs/jxl-encoder); both are on by default and gated by
+//! the `decode` and `encode` features.
+//!
+//! ```
+//! # #[cfg(all(feature = "encode", feature = "decode"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use zenjxl::{LosslessConfig, LossyConfig, PixelLayout, decode, probe, quality_to_distance};
+//!
+//! let (w, h) = (64u32, 64u32);
+//! let rgb = vec![128u8; (w * h * 3) as usize];
+//!
+//! // Lossy: map a 0-100 quality to a butteraugli distance (lower = better).
+//! let lossy = LossyConfig::new(quality_to_distance(85.0)).encode(&rgb, w, h, PixelLayout::Rgb8)?;
+//! // Lossless: exact round trip.
+//! let lossless = LosslessConfig::new().encode(&rgb, w, h, PixelLayout::Rgb8)?;
+//!
+//! let info = probe(&lossless)?;
+//! assert_eq!((info.width, info.height), (w, h));
+//! let decoded = decode(&lossless, None, &[])?;
+//! assert_eq!(decoded.pixels.width(), w);
+//! # let _ = lossy;
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(feature = "encode", feature = "decode")))]
+//! # fn main() {}
+//! ```
 //!
 //! # zencodec traits
 //!
