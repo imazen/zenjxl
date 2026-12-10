@@ -1,44 +1,15 @@
 // Copyright (c) Imazen LLC.
 // Licensed under AGPL-3.0-or-later. Commercial licenses at https://www.imazen.io/pricing
 //
-//! Parallel-build determinism: the same config must produce
-//! byte-identical output at `threads = 1` and `threads = N` under the
-//! `parallel` feature (which also enables jxl-encoder's
-//! `parallel-tree-learning`).
+//! Parallel-build determinism for the JPEG XL paths with worker-invariant
+//! output. The sweep harness uses one worker. These tests exercise the same
+//! VarDCT modes and explicit Modular tree policies with dedicated and ambient
+//! pools.
 //!
-//! Why this lives here and not only upstream: the sweep fingerprint
-//! contract (`docs/VARIANT_GENERATION.md` §4) deliberately leaves the
-//! thread count OUT of the fingerprint — "threading knobs must be
-//! byte-neutral" — and `examples/sweep_validate.rs` proves its axes on a
-//! non-`parallel` build with threads pinned to 1. This is the
-//! zenjxl-side check that the `parallel` build honours that assumption,
-//! so a sweep run on a `parallel` build produces the bytes the harness
-//! validated. Tracked in imazen/zenjxl#8 (item 4).
-//!
-//! **What the maiden run (2026-08-27, jxl-encoder path dep) measured on
-//! the 512×384 image below** — every cell deterministic across repeats:
-//!
-//! | mode (`LosslessConfig::with_sectioned_trees`) | e5 | e7 | e9 |
-//! |---|---|---|---|
-//! | `Off` / `On` / `Hybrid` | invariant | invariant | invariant |
-//! | `Auto` (default) | **threads=1 ≠ threads≥2 (and ≠ 0)** | **same** | invariant |
-//! | lossy d=1.0 (any) | — | invariant | invariant |
-//!
-//! The parallel machinery is byte-deterministic; the ONE divergence is
-//! upstream's `SectionedTrees::Auto` policy (jxl-encoder `api.rs`,
-//! 2026-08-19: "sectioned at effort <= 7 with more than one worker"),
-//! which makes the DEFAULT lossless config at e≤7 resolve to `Off`
-//! bytes at `threads=1` and `On` bytes at `threads>1` (e7: 265,500 B vs
-//! 279,016 B here). That is a mode-selection policy consulting the
-//! thread count, not a race — and `sectioned_trees` is not part of the
-//! sweep fingerprint. How zenjxl's sweep should treat it (pin a
-//! thread-invariant mode in `LosslessVariant::build`, or add
-//! `sectioned_trees` as an axis + hash it, or ask upstream to drop the
-//! thread arm from `Auto`) is an open policy decision on #8; until it is
-//! made, the sweep contract holds only at `threads = 1` for lossless
-//! e≤7, and the default-`Auto` e≤7 case is deliberately NOT asserted
-//! here (it would fail, and a test asserting the divergence would
-//! enshrine it).
+//! Modular `SectionedTrees::Auto` can select local trees when a low-effort
+//! job runs with multiple workers. The shared fingerprint records that
+//! policy separately from serial execution. These tests cover automatic
+//! trees at effort 9, where that thread-dependent decision is inactive.
 //!
 //! Sizing: 512×384 RGB8 (196,608 px) with a noise band so the modular
 //! tree learner sees far more than the e≤7 `parallel_root_threshold`
@@ -119,8 +90,7 @@ fn assert_thread_invariant(label: &str, encode: impl Fn(usize) -> Vec<u8>) {
         assert!(
             parallel == sequential,
             "{label}: threads={n} output ({} B) differs from threads=1 ({} B) — \
-             the parallel build is not byte-deterministic, which breaks the sweep \
-             fingerprint contract (thread count is excluded from the fingerprint)",
+             expected this configuration to be worker-invariant",
             parallel.len(),
             sequential.len()
         );

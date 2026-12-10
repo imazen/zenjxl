@@ -3,8 +3,8 @@
 use super::{Control, Failure, NativeState as Error, located};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use jxl::api::{
-    JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlPixelFormat,
-    ProcessingResult, VisibleFrameInfo, states,
+    JxlCodestreamLevel, JxlDataFormat, JxlDecoder, JxlDecoderLimits, JxlDecoderOptions,
+    JxlOutputBuffer, JxlPixelFormat, ProcessingResult, VisibleFrameInfo, states,
 };
 use zencodec::collection::{
     Collection, CollectionError, Composition, ImageDescription as Description, ImageId,
@@ -58,6 +58,9 @@ pub(super) fn complete<T, U>(result: ProcessingResult<T, U>) -> Result<T, Failur
 
 fn options() -> JxlDecoderOptions {
     JxlDecoderOptions::default()
+        .with_limits(
+            JxlDecoderLimits::default().with_max_codestream_level(JxlCodestreamLevel::Level10),
+        )
         .with_adjust_orientation(false)
         .with_dither_u8(false)
 }
@@ -244,7 +247,7 @@ impl<'a> JxlItems<'a> {
             decoder.set_pixel_format(format.clone());
         }
         let profile = decoder.output_color_profile().clone();
-        // PixelSlice requires whole-pixel strides, not just sample alignment.
+        // PixelView requires whole-pixel strides, not just sample alignment.
         // We own these buffers, so request one pixel of padding. The native
         // 13-byte padding stress path remains in the native qualification harness.
         let padding = format.color_type.samples_per_pixel() * 4;
@@ -358,7 +361,7 @@ pub(super) fn decode_next_details(
     let frame = complete(decoder.process(input)?)?;
     let header = frame.frame_header();
     let (width, height) = header.size;
-    let layer = frame.frame_layer_info();
+    let layer = frame.frame_layer_info()?;
     let mut planes = Vec::new();
     planes.try_reserve_exact(1 + format.extra_channel_format.len())?;
     for channels in core::iter::once(format.color_type.samples_per_pixel()).chain(

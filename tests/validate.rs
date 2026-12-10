@@ -9,7 +9,7 @@
 
 #![cfg(all(feature = "zencodec", feature = "encode", feature = "decode"))]
 
-use zencodec::encode::EncoderConfig;
+use zencodec::encode::{EncoderConfig, Fidelity};
 use zenjxl::{JxlDecoderConfig, JxlEncoderConfig, ValidationError};
 
 #[test]
@@ -26,7 +26,7 @@ fn happy_path_decoder_validates() {
 
 #[test]
 fn happy_path_in_range_quality_validates() {
-    let cfg = JxlEncoderConfig::new().with_generic_quality(80.0);
+    let cfg = JxlEncoderConfig::new().with_fidelity(Fidelity::codec_quality(80.0));
     cfg.validate().expect("quality=80 validates");
 }
 
@@ -35,7 +35,7 @@ fn out_of_range_generic_quality_rejected() {
     // Setter does NOT clamp generic_quality (it stores the raw value
     // verbatim for roundtrip fidelity, then maps to a clamped distance
     // internally). validate() catches the out-of-range stored value.
-    let cfg = JxlEncoderConfig::new().with_generic_quality(150.0);
+    let cfg = JxlEncoderConfig::new().with_fidelity(Fidelity::codec_quality(150.0));
     let err = cfg.validate().expect_err("quality=150 should be rejected");
     match err {
         ValidationError::GenericQualityOutOfRange { value, valid } => {
@@ -48,7 +48,7 @@ fn out_of_range_generic_quality_rejected() {
 
 #[test]
 fn nan_generic_quality_rejected() {
-    let cfg = JxlEncoderConfig::new().with_generic_quality(f32::NAN);
+    let cfg = JxlEncoderConfig::new().with_fidelity(Fidelity::codec_quality(f32::NAN));
     let err = cfg.validate().expect_err("NaN quality should be rejected");
     assert!(matches!(
         err,
@@ -58,7 +58,7 @@ fn nan_generic_quality_rejected() {
 
 #[test]
 fn negative_generic_quality_rejected() {
-    let cfg = JxlEncoderConfig::new().with_generic_quality(-1.0);
+    let cfg = JxlEncoderConfig::new().with_fidelity(Fidelity::codec_quality(-1.0));
     let err = cfg.validate().expect_err("quality=-1 should be rejected");
     assert!(matches!(
         err,

@@ -20,43 +20,47 @@
 //! `zenjxl-decoder` dependency, which this preference cannot reach; it governs
 //! only the wrapper-owned output buffers (see `decode.rs` / `codec.rs`).
 //!
-//! [`AllocPreference`]: zencodec::AllocPreference
+//! [`AllocPreference`]: zencodec::resources::AllocPreference
 
+#[cfg(test)]
 use alloc::vec::Vec;
+#[cfg(test)]
 use whereat::{At, at};
 
+#[cfg(test)]
 use crate::error::JxlError;
 
-/// Resolve the 3-mode [`AllocPreference`](zencodec::AllocPreference) against
+/// Resolve the 3-mode [`AllocPreference`](zencodec::resources::AllocPreference) against
 /// THIS site's default fallibility.
 ///
-/// * [`Fallible`](zencodec::AllocPreference::Fallible) → always `true`.
-/// * [`Infallible`](zencodec::AllocPreference::Infallible) → always `false`.
-/// * [`CodecDefault`](zencodec::AllocPreference::CodecDefault) (and any future
+/// * [`Fallible`](zencodec::resources::AllocPreference::Fallible) → always `true`.
+/// * [`Infallible`](zencodec::resources::AllocPreference::Infallible) → always `false`.
+/// * [`CodecDefault`](zencodec::resources::AllocPreference::CodecDefault) (and any future
 ///   `#[non_exhaustive]` variant) → the site default, unchanged.
 #[inline]
 #[must_use]
 pub(crate) fn resolve_fallible(
-    pref: zencodec::AllocPreference,
+    pref: zencodec::resources::AllocPreference,
     site_default_fallible: bool,
 ) -> bool {
     match pref {
-        zencodec::AllocPreference::Fallible => true,
-        zencodec::AllocPreference::Infallible => false,
+        zencodec::resources::AllocPreference::Fallible => true,
+        zencodec::resources::AllocPreference::Infallible => false,
         _ => site_default_fallible,
     }
 }
 
 /// Allocate `n` zeroed bytes, honoring the per-site fallibility.
 ///
-/// `pref` is the caller's [`AllocPreference`](zencodec::AllocPreference);
+/// `pref` is the caller's [`AllocPreference`](zencodec::resources::AllocPreference);
 /// `site_default_fallible` is this site's default when `pref` is `CodecDefault`.
 ///
 /// * fallible → allocator-zeroed storage, returning
 ///   [`JxlError::OutOfMemory`] on allocation failure.
 /// * infallible → `vec![0u8; n]` (single `calloc`, aborts on OOM).
+#[cfg(test)]
 pub(crate) fn alloc_zeroed(
-    pref: zencodec::AllocPreference,
+    pref: zencodec::resources::AllocPreference,
     site_default_fallible: bool,
     n: usize,
 ) -> Result<Vec<u8>, At<JxlError>> {
@@ -74,7 +78,7 @@ pub(crate) fn alloc_zeroed(
 /// Allocate an empty `Vec<u8>` with reserved capacity for `cap` bytes, honoring
 /// the per-site fallibility (for the `Vec::with_capacity` + extend sites).
 ///
-/// `pref` is the caller's [`AllocPreference`](zencodec::AllocPreference);
+/// `pref` is the caller's [`AllocPreference`](zencodec::resources::AllocPreference);
 /// `site_default_fallible` is this site's default when `pref` is `CodecDefault`.
 ///
 /// * fallible → `try_reserve_exact`, returning [`JxlError::OutOfMemory`] on
@@ -89,7 +93,7 @@ pub(crate) fn alloc_zeroed(
 /// the same preference.
 #[cfg(test)]
 pub(crate) fn vec_with_capacity(
-    pref: zencodec::AllocPreference,
+    pref: zencodec::resources::AllocPreference,
     site_default_fallible: bool,
     cap: usize,
 ) -> Result<Vec<u8>, At<JxlError>> {
@@ -109,7 +113,7 @@ pub(crate) fn vec_with_capacity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zencodec::AllocPreference;
+    use zencodec::resources::AllocPreference;
 
     // `CodecDefault` keeps each site's own default fallibility.
 
@@ -140,9 +144,9 @@ mod tests {
     #[test]
     fn zeroed_boundaries_preserve_policy_and_growth() {
         for pref in [
-            zencodec::AllocPreference::CodecDefault,
-            zencodec::AllocPreference::Fallible,
-            zencodec::AllocPreference::Infallible,
+            zencodec::resources::AllocPreference::CodecDefault,
+            zencodec::resources::AllocPreference::Fallible,
+            zencodec::resources::AllocPreference::Infallible,
         ] {
             for site in [false, true] {
                 for n in [0, 1, 4095, 4096, 4097] {
@@ -161,7 +165,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "capacity overflow")]
     fn infallible_overflow_panics() {
-        let _ = alloc_zeroed(zencodec::AllocPreference::Infallible, false, usize::MAX);
+        let _ = alloc_zeroed(
+            zencodec::resources::AllocPreference::Infallible,
+            false,
+            usize::MAX,
+        );
     }
 
     #[test]

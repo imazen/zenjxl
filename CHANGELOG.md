@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### QUEUED BREAKING CHANGES
+
+- Use jxl-encoder 0.5.0 at `6618b8e3` to share the pixel 0.6 Orientation
+  and gain-map metadata contract across the zencodec and JPEG-lossy paths.
+
+- The zenpixels 0.6 cohort replaces `PixelBuffer`, `PixelSlice` and
+  `PixelDescriptor` with `PixelBuf`, `PixelView` and `PixelFormat`.
+  Whole-image and animation decode adopt native-aligned output storage
+  directly. The output format describes the decoder's active color profile.
+  Integer evidence reports a full-range grid common to the delivered channels.
+- Reconstruct a `jhgm` gain map in stored coordinates before correcting the
+  base orientation. The final byte permutation retains HDR metadata and
+  color provenance.
+
+### Earlier changes
+
 - Upgrade `archmage` dev-dependency to `0.9.33`, advance `[patch.crates-io]`
   pins for `jxl-encoder` (`c087fbd6`), `ultrahdr-core` (`c67bee41`), `zenflate`
   (`7270e38f`), and `butteraugli` (`48387382`) while keeping `zenjxl-decoder`
