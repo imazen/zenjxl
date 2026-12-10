@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Add checked JPEG XL encode parameters and operating points through the
+  `zencodec` feature. Configure fixed or geometry-adaptive effort, native
+  faster-decoding tiers, and VarDCT overrides with explicit conflict handling.
+  Replay resolved presets through typed or erased jobs and `CodecSet`.
+- Adopt the zenpixels 0.5 interchange types. Row jobs admit an
+  `EncodeDeclaration`, verify its sample-depth claim as rows arrive, and
+  report full-frame retention with output at finish.
+
 - Upgrade `archmage` dev-dependency to `0.9.33`, advance `[patch.crates-io]`
   pins for `jxl-encoder` (`c087fbd6`), `ultrahdr-core` (`c67bee41`), `zenflate`
   (`7270e38f`), and `butteraugli` (`48387382`) while keeping `zenjxl-decoder`
