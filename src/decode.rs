@@ -1542,10 +1542,35 @@ pub(crate) fn decode_with_still_admission_and_cms(
     let mut decoder = read_header_with_stop(&mut input, make_options, admission, step_stop)?;
     let meta = configure_decoder_header(&mut decoder, preferred, limits, cms.has_cms(), true)?;
 
-    // Phase 2: frame info
-    let result = match step_stop {
-        Some(s) => decoder.process_with_stop(&mut input, s),
-        None => decoder.process(&mut input),
+    // Phase 2 & 3: frame info + decode pixels.
+    let (buf, final_decoder) =
+        decode_frame_to_storage(decoder, &mut input, &meta, alloc_pref, step_stop, None)?;
+
+    // Phase 4: trailing boxes, clamping, pixel adoption.
+    finish_decoded_frame(
+        final_decoder,
+        &mut input,
+        buf,
+        meta,
+        stop.as_deref(),
+        step_stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_frame_to_storage(
+    decoder: JxlDecoder<WithImageInfo>,
+    input: &mut &[u8],
+    meta: &DecodedHeaderMeta,
+    alloc_pref: zencodec::resources::AllocPreference,
+    step_stop: Option<&dyn enough::Stop>,
+    decode_pulse: Option<&dyn zencodec::Pulse>,
+) -> Result<(PixelStorage, JxlDecoder<WithImageInfo>), At<JxlError>> {
+    // Frame info
+    let result = match (decode_pulse, step_stop) {
+        (Some(p), _) => decoder.process_with_pulse(input, p),
+        (None, Some(s)) => decoder.process_with_stop(input, s),
+        (None, None) => decoder.process(input),
     }
     .map_err(|e| e.map_error(map_err))?;
     let decoder = match result {
@@ -1556,20 +1581,31 @@ pub(crate) fn decode_with_still_admission_and_cms(
             )));
         }
     };
+    if let Some(p) = decode_pulse
+        && p.may_report()
+    {
+        let (units, is_last) = decoder.frame_work_units();
+        let total = if is_last {
+            zencodec::how_far::Total::Exact(units)
+        } else {
+            zencodec::how_far::Total::Estimated(units)
+        };
+        let _ = p.set_total(total);
+    }
 
-    // Phase 3: decode pixels.
+    // Decode pixels.
     // The output buffer is sized straight from the (untrusted) header
-    // dimensions, so it honors `alloc_pref` with a *fallible* site default —
-    // see the function docs.
+    // dimensions, so it honors `alloc_pref` with a *fallible* site default.
     let mut buf = alloc_pixel_storage(meta.chosen.channel_type, alloc_pref, meta.buf_size)?;
 
     let output = JxlOutputBuffer::new(buf.as_bytes_mut(), meta.height as usize, meta.bytes_per_row);
-    let result = match step_stop {
-        Some(s) => decoder.process_with_stop(&mut input, &mut [output], s),
-        None => decoder.process(&mut input, &mut [output]),
+    let result = match (decode_pulse, step_stop) {
+        (Some(p), _) => decoder.process_with_pulse(input, &mut [output], p),
+        (None, Some(s)) => decoder.process_with_stop(input, &mut [output], s),
+        (None, None) => decoder.process(input, &mut [output]),
     }
     .map_err(|e| e.map_error(map_err))?;
-    let mut final_decoder = match result {
+    let final_decoder = match result {
         ProcessingResult::Complete { result } => result,
         ProcessingResult::NeedsMoreInput { .. } => {
             return Err(whereat::at!(JxlError::UnexpectedEof(
@@ -1577,7 +1613,17 @@ pub(crate) fn decode_with_still_admission_and_cms(
             )));
         }
     };
+    Ok((buf, final_decoder))
+}
 
+pub(crate) fn finish_decoded_frame(
+    mut final_decoder: JxlDecoder<WithImageInfo>,
+    input: &mut &[u8],
+    mut buf: PixelStorage,
+    meta: DecodedHeaderMeta,
+    stop: Option<&dyn enough::Stop>,
+    step_stop: Option<&dyn enough::Stop>,
+) -> Result<JxlDecodeOutput, At<JxlError>> {
     // Container boxes after the last codestream box (`Exif`, `xml `, `jhgm`, `hCdR`)
     // are parsed only when the box parser is polled again, which the pixel
     // pass does just sometimes (zenjxl#22). Take what is already parsed, then
@@ -1598,8 +1644,8 @@ pub(crate) fn decode_with_still_admission_and_cms(
         }};
     }
     let trailing = match step_stop {
-        Some(s) => final_decoder.process_with_stop(&mut input, s),
-        None => final_decoder.process(&mut input),
+        Some(s) => final_decoder.process_with_stop(input, s),
+        None => final_decoder.process(input),
     };
     match trailing {
         Ok(ProcessingResult::Complete { result }) => merge_trailing!(result),

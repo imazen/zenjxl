@@ -1816,3 +1816,326 @@ fn level5_still_replay_gain_map_reconstruct_and_animation_sink_regressions() {
         );
     }
 }
+
+/// Qualifies opt-in `how-far` decode progress across `DecodeJob::decode`,
+/// `DecodeJob::push_decoder`, `JxlIncrementalDecoder`, and
+/// `JxlAnimationFrameDecoder`:
+/// - One-shot `decode` and `push_decoder` plan clean `header`/`decode`/`finalize`
+///   stages through `zencodec_testkit::pulse::check_checkpoints` with real
+///   per-group-pass units, zero `Abandoned` phases, zero diagnostic incidents,
+///   and exact `Cancelled`/`TimedOut` preservation at every checkpoint.
+/// - `JxlIncrementalDecoder` reports real milestones + real decoded group passes
+///   (both via retained `with_pulse` and borrowed `step(..., Some(&pulse))`),
+///   never counts raw byte arrival alone before decoding completes a header/group,
+///   and preserves caller phase ownership without repeated `split()`.
+/// - `NoPulse`/`StopOnly` (`may_report() == false`) triggers zero `advance`/`split`
+///   calls while retaining cancellation.
+/// - `JxlAnimationFrameDecoder` reports real decoded group-pass units via both
+///   retained `with_pulse` and borrowed per-call `Pulse`.
+#[test]
+fn opt_in_how_far_decode_progress_across_decode_push_incremental_and_animation() {
+    use std::sync::atomic::AtomicU64;
+    use zencodec::how_far::{Execution, PhaseSpec, PlanError, Report, SharedPulse, Total};
+    use zencodec_testkit::pulse::{Case, Limits, check_checkpoints};
+
+    struct SpyPulse {
+        units: AtomicU64,
+        splits: AtomicUsize,
+        totals: AtomicUsize,
+        polls: AtomicUsize,
+        may_report: bool,
+    }
+
+    impl SpyPulse {
+        fn new(may_report: bool) -> Self {
+            Self {
+                units: AtomicU64::new(0),
+                splits: AtomicUsize::new(0),
+                totals: AtomicUsize::new(0),
+                polls: AtomicUsize::new(0),
+                may_report,
+            }
+        }
+    }
+
+    impl Stop for SpyPulse {
+        fn check(&self) -> Result<(), StopReason> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    impl Report for SpyPulse {
+        fn advance(&self, completed: u64) {
+            self.units.fetch_add(completed, Ordering::Relaxed);
+        }
+        fn may_report(&self) -> bool {
+            self.may_report
+        }
+    }
+
+    impl Pulse for SpyPulse {
+        fn split(
+            &self,
+            execution: Execution,
+            parts: &[PhaseSpec<'_>],
+        ) -> Result<Vec<zencodec::how_far::Child<'_>>, PlanError> {
+            self.splits.fetch_add(1, Ordering::Relaxed);
+            zencodec::NoPulse.split(execution, parts)
+        }
+        fn set_total(&self, _total: Total) -> Result<(), PlanError> {
+            self.totals.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let bike = decoder_resource("resources/test/bike_web_q85.jxl");
+    let prog = decoder_resource("resources/test/progressive_ac.jxl");
+    let anim = decoder_resource("resources/test/ooo_jxlp_multiframe.jxl");
+    // Compact 300x300 (2x2 = 4 groups) JXL keeps the exhaustive per-checkpoint
+    // `check_checkpoints` sweep fast in debug/CI while exercising multi-group
+    // decode work and every header/decode/finalize stage transition.
+    let multi_group_300 = encode_test_jxl(300, 300, false);
+
+    // 1. One-shot `decode()` and `push_decoder()` through `check_checkpoints`:
+    //    real staged tree (`header`, `decode`, `finalize`) + real group units +
+    //    zero incidents/abandoned phases across every stop checkpoint.
+    for use_push in [false, true] {
+        let mut saw_uninterrupted_stages = false;
+        let conf = check_checkpoints(
+            Limits {
+                checkpoints: 1024,
+                trace_capacity: 16_384,
+            },
+            |pulse| -> Result<(), zencodec::At<zencodec::CodecError>> {
+                let shared = pulse.share().expect("DiagnosticPulse is shareable");
+                let job = JxlDecoderConfig::new()
+                    .job()
+                    .with_limits(ResourceLimits::none().with_threading(ThreadingPolicy::Sequential))
+                    .with_pulse(shared);
+                if use_push {
+                    let mut sink = RecordingSink::new(false, true);
+                    job.push_decoder(
+                        Cow::Borrowed(&multi_group_300),
+                        &mut sink,
+                        &[PixelFormat::RGB8_SRGB],
+                    )?;
+                } else {
+                    job.decoder(Cow::Borrowed(&multi_group_300), &[PixelFormat::RGB8_SRGB])?
+                        .decode()?;
+                }
+                Ok(())
+            },
+            |err| match err.error().category() {
+                ErrorCategory::Stopped(reason) => Some(reason),
+                _ => None,
+            },
+            |case, trace| {
+                if case == Case::Uninterrupted {
+                    let root = trace.progress.as_ref().expect("progress snapshot");
+                    assert_eq!(
+                        root.children.len(),
+                        3,
+                        "expected [header, decode, finalize] stages (push={use_push})"
+                    );
+                    assert_eq!(root.children[0].name, "header");
+                    assert_eq!(root.children[0].completed, 1);
+                    assert_eq!(root.children[1].name, "decode");
+                    assert!(
+                        root.children[1].completed >= 4,
+                        "expected real decoded group passes in decode stage, got {}",
+                        root.children[1].completed
+                    );
+                    assert_eq!(root.children[2].name, "finalize");
+                    assert_eq!(root.children[2].completed, 1);
+                    saw_uninterrupted_stages = true;
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            conf.is_ok(),
+            "check_checkpoints failed (push={use_push}): {conf:?}"
+        );
+        assert!(saw_uninterrupted_stages);
+    }
+
+    // 2. Non-reporting Pulse (`may_report() == false`) on `decode()` and `push_decoder()`:
+    //    zero `advance`, zero `split`, zero `set_total`, while still polling `Stop`.
+    for use_push in [false, true] {
+        let spy = Arc::new(SpyPulse::new(false));
+        let job = JxlDecoderConfig::new()
+            .job()
+            .with_pulse(SharedPulse::new(spy.clone()));
+        if use_push {
+            let mut sink = RecordingSink::new(false, true);
+            job.push_decoder(Cow::Borrowed(&bike), &mut sink, &[PixelFormat::RGB8_SRGB])
+                .unwrap();
+        } else {
+            job.decoder(Cow::Borrowed(&bike), &[PixelFormat::RGB8_SRGB])
+                .unwrap()
+                .decode()
+                .unwrap();
+        }
+        assert_eq!(spy.units.load(Ordering::Relaxed), 0);
+        assert_eq!(spy.splits.load(Ordering::Relaxed), 0);
+        assert_eq!(spy.totals.load(Ordering::Relaxed), 0);
+        assert!(spy.polls.load(Ordering::Relaxed) >= 2);
+    }
+
+    // 3. `JxlIncrementalDecoder` chunked progressive decode:
+    //    - Byte arrival before header/group completion advances 0 units.
+    //    - Real group passes advance monotonically mid-stream.
+    //    - Both retained `with_pulse(shared)` + `None` AND borrowed `Some(&pulse)`
+    //      never call `split()` across `step()` calls and reach exact total.
+    for via_retained in [true, false] {
+        let spy = Arc::new(SpyPulse::new(true));
+        let mut job = JxlDecoderConfig::new()
+            .job()
+            .with_limits(ResourceLimits::none().with_threading(ThreadingPolicy::Sequential));
+        if via_retained {
+            job = job.with_pulse(SharedPulse::new(spy.clone()));
+        }
+        let mut dec = job.incremental_decoder(&[PixelFormat::RGB8_SRGB]);
+        let mut sink = RecordingSink::new(false, true);
+        let mut pos = 0usize;
+        let mut saw_zero_progress_byte_chunk = false;
+        let mut saw_mid_progress = false;
+        let mut history = Vec::new();
+        loop {
+            let end = (pos + 4096).min(prog.len());
+            let input = Input::new(pos as u64, &prog[pos..end]).with_total_len(prog.len() as u64);
+            let before = spy.units.load(Ordering::Relaxed);
+            let step_pulse: Option<&dyn Pulse> = if via_retained {
+                None
+            } else {
+                Some(spy.as_ref())
+            };
+            let prog_res = dec.step(input, &mut sink, step_pulse).unwrap();
+            let after = spy.units.load(Ordering::Relaxed);
+            assert!(after >= before, "progress must be monotone");
+            pos += prog_res.consumed;
+            if prog_res.consumed > 0 && after == before && before > 0 {
+                saw_zero_progress_byte_chunk = true;
+            }
+            if after > 1 {
+                history.push(after);
+            }
+            if matches!(prog_res.event, Event::Done(_)) {
+                break;
+            }
+        }
+        let total_reported = spy.units.load(Ordering::Relaxed);
+        if history.iter().any(|&u| u > 1 && u < total_reported) {
+            saw_mid_progress = true;
+        }
+        assert!(
+            total_reported > 20,
+            "progressive_ac must report header + many group passes + finalize (via_retained={via_retained}), got {total_reported}"
+        );
+        assert!(
+            saw_zero_progress_byte_chunk,
+            "byte-arrival chunks without completed groups must report 0 (via_retained={via_retained})"
+        );
+        assert!(
+            saw_mid_progress,
+            "expected monotonic mid-stream progress before completion (via_retained={via_retained})"
+        );
+        assert_eq!(
+            spy.splits.load(Ordering::Relaxed),
+            0,
+            "incremental step() must not split caller pulse across steps"
+        );
+        assert_eq!(
+            spy.totals.load(Ordering::Relaxed),
+            1,
+            "incremental frame total must be declared once"
+        );
+    }
+
+    // 4. `JxlIncrementalDecoder` through `check_checkpoints` (borrowed `&dyn Pulse`
+    //    across 16 KiB chunks): zero incidents, zero abandoned phases, real completed units.
+    {
+        let mut saw_progress = false;
+        let conf = check_checkpoints(
+            Limits {
+                checkpoints: 1024,
+                trace_capacity: 16_384,
+            },
+            |pulse| -> Result<(), StepError<zencodec::At<zencodec::CodecError>>> {
+                let mut dec = JxlDecoderConfig::new()
+                    .job()
+                    .with_limits(ResourceLimits::none().with_threading(ThreadingPolicy::Sequential))
+                    .incremental_decoder(&[PixelFormat::RGB8_SRGB]);
+                let mut sink = RecordingSink::new(false, true);
+                let mut pos = 0usize;
+                loop {
+                    let end = (pos + 2048).min(multi_group_300.len());
+                    let input = Input::new(pos as u64, &multi_group_300[pos..end])
+                        .with_total_len(multi_group_300.len() as u64);
+                    let p = dec.step(input, &mut sink, Some(pulse))?;
+                    pos += p.consumed;
+                    if matches!(p.event, Event::Done(_)) {
+                        return Ok(());
+                    }
+                }
+            },
+            |err| match err {
+                StepError::Cancelled(reason) => Some(*reason),
+                StepError::Codec(ce) => match ce.error().category() {
+                    ErrorCategory::Stopped(reason) => Some(reason),
+                    _ => None,
+                },
+                _ => None,
+            },
+            |case, trace| {
+                if case == Case::Uninterrupted {
+                    let root = trace.progress.as_ref().expect("progress snapshot");
+                    assert!(
+                        root.completed >= 6,
+                        "expected header + group passes + finalize in incremental trace, got {}",
+                        root.completed
+                    );
+                    saw_progress = true;
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            conf.is_ok(),
+            "incremental check_checkpoints failed: {conf:?}"
+        );
+        assert!(saw_progress);
+    }
+
+    // 5. `JxlAnimationFrameDecoder`: real group-pass units via both retained
+    //    `with_pulse` and borrowed per-call `Pulse`, zero splits.
+    for via_retained in [true, false] {
+        let spy = Arc::new(SpyPulse::new(true));
+        let mut job = JxlDecoderConfig::new().job();
+        if via_retained {
+            job = job.with_pulse(SharedPulse::new(spy.clone()));
+        }
+        let mut dec = job
+            .animation_frame_decoder(Cow::Borrowed(&anim), &[PixelFormat::RGB8_SRGB])
+            .unwrap();
+        let mut frame_count = 0usize;
+        loop {
+            let step_pulse: Option<&dyn Pulse> = if via_retained {
+                None
+            } else {
+                Some(spy.as_ref())
+            };
+            match dec.render_next_frame_owned(step_pulse).unwrap() {
+                Some(_) => frame_count += 1,
+                None => break,
+            }
+        }
+        assert!(frame_count >= 2);
+        assert!(
+            spy.units.load(Ordering::Relaxed) >= frame_count as u64,
+            "animation decode must report real decoded frame/group work (via_retained={via_retained})"
+        );
+        assert_eq!(spy.splits.load(Ordering::Relaxed), 0);
+    }
+}
