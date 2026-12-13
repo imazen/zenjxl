@@ -3,7 +3,7 @@
 #![cfg(all(feature = "encode", feature = "decode", feature = "zencodec"))]
 
 use zencodec::decode::DecoderConfig as _;
-use zencodec::encode::{EncodeJob as _, EncoderConfig as _};
+use zencodec::encode::{EncodeJob as _, EncoderConfig as _, Fidelity};
 use zencodec_testkit as tk;
 use zenjxl::{JxlDecoderConfig, JxlEncoderConfig};
 
@@ -12,7 +12,7 @@ fn incremental_contract_holds() {
     assert!(JxlDecoderConfig::capabilities().incremental());
     for enc in [
         JxlEncoderConfig::new(),
-        JxlEncoderConfig::new().with_lossless(true),
+        JxlEncoderConfig::new().with_fidelity(Fidelity::Lossless),
     ] {
         for img in [
             tk::TestImage::rgb8_gradient(37, 21),

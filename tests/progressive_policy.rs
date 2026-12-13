@@ -67,14 +67,14 @@ fn non_progressive_jxl() -> Vec<u8> {
 /// The adapter returns the envelope (`At<CodecError>`, Pattern B), not the
 /// typed `At<JxlError>`; the specific variant stays recoverable as the
 /// envelope's detail (asserted below).
-#[allow(deprecated)] // Exercises the legacy best-effort `with_policy` setter.
 fn decode_with_policy(
     data: Vec<u8>,
     policy: DecodePolicy,
 ) -> Result<zencodec::decode::DecodeOutput, whereat::At<zencodec::CodecError>> {
     JxlDecoderConfig::new()
         .job()
-        .with_policy(policy)
+        .try_with_policy(policy)
+        .expect("apply decode policy")
         .decoder(Cow::Owned(data), &[])
         .expect("build decoder")
         .decode()
@@ -96,7 +96,7 @@ fn progressive_rejected_when_policy_forbids() {
             // envelope (this is what a generic consumer routes on).
             assert_eq!(
                 at.error().category(),
-                zencodec::ErrorCategory::Policy(zencodec::PolicyKind::Decode),
+                zencodec::ErrorCategory::Policy(zencodec::errors::PolicyKind::Decode),
                 "progressive rejection must categorize as Policy(Decode)"
             );
             assert_eq!(at.error().codec(), Some("zenjxl"));

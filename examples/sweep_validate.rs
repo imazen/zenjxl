@@ -12,7 +12,7 @@
 //! 1. **Fingerprint contract** — equal fingerprint ⇒ byte-identical
 //!    output, on real encodes of the documented alias pairs (the
 //!    generic-quality calibration plateau, quality-vs-distance
-//!    spellings, the `gather_dedup_phase3` exclusion, the
+//!    spellings, the `gather_dedup_phase3` compute alias, the
 //!    `tree_parallel_*` scheduling-only claim), plus distinct-
 //!    fingerprint negative controls.
 //! 2. **No inert step** — every curated axis step changes output bytes
@@ -50,7 +50,7 @@
 //! ```bash
 //! CODEC_CORPUS_DIR=$HOME/work/codec-eval/codec-corpus \
 //! GIT_COMMIT=$(git rev-parse --short HEAD) cargo run --release \
-//!   --example sweep_validate --features __expert -- \
+//!   --example sweep_validate --features __expert,zencodec -- \
 //!   --out benchmarks/sweep_validate_$(date +%F).tsv
 //! ```
 //!
@@ -58,15 +58,17 @@
 //! inert step, lossless roundtrip mismatch, ordering breakage, encode
 //! error).
 
+mod common;
+
 use std::collections::HashMap;
 use std::io::Write as _;
 
-use imgref::ImgVec;
-use rgb::{ComponentBytes, RGB8};
-use zenjpeg_bench_utils::{
+use common::{
     RgbImage, codec_corpus_dir, generate_checkerboard, generate_complex, generate_noise,
     generate_photo_like, load_png,
 };
+use imgref::ImgVec;
+use rgb::{ComponentBytes, RGB8};
 use zenjxl::sweep::{
     AlphaCoding, BuiltConfig, LosslessVariant, LossyVariant, NamedLosslessParams, NamedLossyParams,
     QualityGrid, SweepAxes, SweepBuilder, SweepVariant, fingerprint, resolve_distance_for_quality,
@@ -263,9 +265,9 @@ fn encode_layout(cfg: &BuiltConfig, px: &[u8], w: u32, h: u32, layout: PixelLayo
 }
 
 fn decode_rgba8(jxl: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let out = zenjxl::decode(jxl, None, &[zenpixels::PixelDescriptor::RGBA8]).ok()?;
+    let out = zenjxl::decode(jxl, None, &[zenpixels::PixelFormat::RGBA8_SRGB]).ok()?;
     let (w, h) = (out.info.width, out.info.height);
-    let px = out.pixels.into_parts().data;
+    let px = out.pixels.into_vec::<u8>().ok()?;
     (px.len() == (w as usize) * (h as usize) * 4).then_some((px, w, h))
 }
 
@@ -658,9 +660,9 @@ fn alpha_leg(
 const ALPHA_LABELS: [&str; 6] = ["ad2", "ad10", "asq2", "asq10", "keepinv", "zeroinv"];
 
 fn decode_rgb8(jxl: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let out = zenjxl::decode(jxl, None, &[zenpixels::PixelDescriptor::RGB8]).ok()?;
+    let out = zenjxl::decode(jxl, None, &[zenpixels::PixelFormat::RGB8_SRGB]).ok()?;
     let (w, h) = (out.info.width, out.info.height);
-    Some((out.pixels.into_parts().data, w, h))
+    Some((out.pixels.into_vec::<u8>().ok()?, w, h))
 }
 
 fn ssim2(orig: &RgbImage, jxl: &[u8]) -> f64 {
@@ -737,6 +739,52 @@ struct Measure {
     bytes: usize,
     hash: u64,
     ssim2: f64,
+}
+
+#[cfg(feature = "zencodec")]
+fn check_operating_point_parity(image: &RgbImage, hard_failures: &mut Vec<String>) {
+    use zencodec::encode::{DecodeComplexity, Effort, EncodeParams, EncoderConfig, Fidelity};
+    use zencodec::estimate::ImageCharacteristics;
+    use zenjxl::sweep::variant_from_cell_id;
+    use zenjxl::{JxlCustomParams, JxlEncoderConfig};
+
+    let image = ImageCharacteristics::new(
+        image.width() as u32,
+        image.height() as u32,
+        zenpixels::PixelFormat::RGB8_SRGB,
+    );
+    let config = JxlEncoderConfig::new();
+    let cases = [
+        (
+            "vd-e5_zen_def-epf0-fd4_q85",
+            EncodeParams::new()
+                .with_fidelity(Fidelity::codec_quality(85.0))
+                .with_effort(Effort::CodecSpecific(5))
+                .with_decode_complexity(DecodeComplexity::Fastest)
+                .with_custom(JxlCustomParams::new().with_epf_level(0)),
+        ),
+        (
+            "mod-e7_def-fd2",
+            EncodeParams::new()
+                .with_fidelity(Fidelity::Lossless)
+                .with_effort(Effort::CodecSpecific(7))
+                .with_decode_complexity(DecodeComplexity::Fast),
+        ),
+    ];
+    for (id, params) in cases {
+        let variant = variant_from_cell_id(id).expect("known sweep variant");
+        match config.try_resolve_operating_point_with(&params, &image) {
+            Ok(point) if point.resolved_fingerprint() == Some(fingerprint(&variant)) => {
+                println!("PASS operating-point parity: {id}");
+            }
+            Ok(point) => hard_failures.push(format!(
+                "{id}: sweep fingerprint {:016x} differs from operating point {:?}",
+                fingerprint(&variant),
+                point.resolved_fingerprint()
+            )),
+            Err(error) => hard_failures.push(format!("{id}: operating point refused: {error}")),
+        }
+    }
 }
 
 fn main() {
@@ -1127,6 +1175,8 @@ fn main() {
     // Fingerprint contract on real encodes.
     // ------------------------------------------------------------------
     let photo = &images[0].1;
+    #[cfg(feature = "zencodec")]
+    check_operating_point_parity(photo, &mut hard_failures);
     let lossy_variant = |distance: f32| LossyVariant {
         distance,
         effort: 7,
@@ -1152,39 +1202,41 @@ fn main() {
         palette_colors: None,
         zero_invisible: false,
     };
+    enum PairRelation {
+        Alias,
+        ScheduleOnly,
+        Distinct,
+    }
     let byte_pair = |what: &str,
                      a: &SweepVariant,
                      b: &SweepVariant,
                      img: &RgbImage,
-                     expect_equal: bool,
+                     relation: PairRelation,
                      hard_failures: &mut Vec<String>| {
-        let fa = fingerprint(a);
-        let fb = fingerprint(b);
+        let identity_equal = fingerprint(a) == fingerprint(b);
+        if identity_equal != matches!(relation, PairRelation::Alias) {
+            hard_failures.push(format!(
+                "{what}: sweep identity disagrees with the expected alias"
+            ));
+        }
+        let expect_equal_bytes = !matches!(relation, PairRelation::Distinct);
+        let compute_equal =
+            zenjxl::sweep::encode_fingerprint(a) == zenjxl::sweep::encode_fingerprint(b);
+        if compute_equal != expect_equal_bytes {
+            hard_failures.push(format!(
+                "{what}: encode key disagrees with the expected alias"
+            ));
+        }
         let ea = encode(&a.build(), img);
         let eb = encode(&b.build(), img);
-        let bytes_equal = ea == eb;
-        if expect_equal {
-            if fa != fb {
-                hard_failures.push(format!("{what}: fingerprints differ but should alias"));
-            }
-            if bytes_equal {
-                println!("PASS alias bytes: {what}");
-            } else {
-                hard_failures.push(format!(
-                    "FINGERPRINT CONTRACT VIOLATION: {what} — equal fingerprint, bytes differ ({} vs {} bytes)",
-                    ea.len(),
-                    eb.len()
-                ));
-            }
+        if (ea == eb) == expect_equal_bytes {
+            println!("PASS fingerprint and bytes: {what}");
         } else {
-            if fa == fb {
-                hard_failures.push(format!("{what}: fingerprints equal but should differ"));
-            }
-            if bytes_equal {
-                hard_failures.push(format!("{what}: control pair produced identical bytes"));
-            } else {
-                println!("PASS control distinct: {what}");
-            }
+            hard_failures.push(format!(
+                "{what}: bytes disagree with the expected alias ({} vs {} bytes)",
+                ea.len(),
+                eb.len()
+            ));
         }
     };
     println!();
@@ -1196,7 +1248,7 @@ fn main() {
         &SweepVariant::Lossy(lossy_variant(resolve_distance_for_quality(10.0))),
         &SweepVariant::Lossy(lossy_variant(resolve_distance_for_quality(20.0))),
         photo,
-        true,
+        PairRelation::Alias,
         &mut hard_failures,
     );
     // 2. Quality-vs-distance spellings of the same resolved distance.
@@ -1211,10 +1263,10 @@ fn main() {
             zenjxl::calibrated_jxl_quality(85.0),
         ))),
         photo,
-        true,
+        PairRelation::Alias,
         &mut hard_failures,
     );
-    // 3. gather_dedup_phase3 exclusion: byte-neutral with gather_dedup
+    // 3. gather_dedup_phase3 compute alias: byte-neutral with gather_dedup
     //    off (inert prerequisite) AND with it on (table implementation
     //    only).
     let mut p_off = LosslessInternalParams::default();
@@ -1224,7 +1276,7 @@ fn main() {
         &SweepVariant::Lossless(lossless_variant(LosslessInternalParams::default())),
         &SweepVariant::Lossless(lossless_variant(p_off)),
         photo,
-        true,
+        PairRelation::ScheduleOnly,
         &mut hard_failures,
     );
     let mut p_g = LosslessInternalParams::default();
@@ -1236,7 +1288,7 @@ fn main() {
         &SweepVariant::Lossless(lossless_variant(p_g.clone())),
         &SweepVariant::Lossless(lossless_variant(p_g3)),
         photo,
-        true,
+        PairRelation::ScheduleOnly,
         &mut hard_failures,
     );
     // 4. tree_parallel_* scheduling-only claim (sequential build: the
@@ -1249,7 +1301,7 @@ fn main() {
         &SweepVariant::Lossless(lossless_variant(LosslessInternalParams::default())),
         &SweepVariant::Lossless(lossless_variant(p_par)),
         photo,
-        true,
+        PairRelation::ScheduleOnly,
         &mut hard_failures,
     );
     let mut p_depth = LosslessInternalParams::default();
@@ -1259,7 +1311,7 @@ fn main() {
         &SweepVariant::Lossless(lossless_variant(LosslessInternalParams::default())),
         &SweepVariant::Lossless(lossless_variant(p_depth)),
         photo,
-        true,
+        PairRelation::ScheduleOnly,
         &mut hard_failures,
     );
     // 5. smart_fanout (config-level, not a sweep axis): upstream
@@ -1296,7 +1348,7 @@ fn main() {
             ..lossy_variant(resolve_distance_for_quality(85.0))
         }),
         photo,
-        false,
+        PairRelation::Distinct,
         &mut hard_failures,
     );
     let mut p_rct1 = LosslessInternalParams::default();
@@ -1306,7 +1358,7 @@ fn main() {
         &SweepVariant::Lossless(lossless_variant(LosslessInternalParams::default())),
         &SweepVariant::Lossless(lossless_variant(p_rct1)),
         photo,
-        false,
+        PairRelation::Distinct,
         &mut hard_failures,
     );
 

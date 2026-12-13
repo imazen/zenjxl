@@ -116,64 +116,43 @@ and the per-mode dead knobs; per-tool introspection would require
 upstream to expose its resolved profile (a reasonable future `__expert`
 addition — see Known limits).
 
-### 4. Byte-identity fingerprints over RESOLVED state
+### 4. Fingerprints over resolved state
 
-`sweep::fingerprint` (FNV-1a) hashes the resolved variant state. The
-marquee JXL alias is in the quality mapping itself: the
-CID22-calibrated generic-quality table **plateaus at q ≤ 20** (all map
-to native quality 5.0 → distance 8.5), so five of the 21 step-5 grid
-points are one encode — a 19% grid reduction before any encode runs,
-recorded as aliases exactly like zenjpeg's Glassa anchor clamp.
-Quality-vs-distance spellings of the same resolved distance merge the
-same way.
+Sweep variants and zencodec operating points share the native FNV-1a
+fingerprint. It reads the built VarDCT or Modular config, including the
+distance, native effort, encoder mode, strategy, decode-speed tier and
+mode-specific settings. The effort and mode identify the native effort
+schedule. The q ≤ 20 calibration plateau and equal quality and direct-distance
+spellings share a digest.
 
-Exclusions (each must be encode-provable, per the zenjpeg
-`TrellisSpeedMode` lesson):
+- Absent/default gaborish resolves through the native schedule. Tier 4
+  and distances at or below 0.5 suppress the filter. Tier ≥ 2 normalizes
+  the automatic Modular group size to shift 0 through effort 10. Archival
+  trials can replace an unpinned group size, so the pin stays distinct.
+- Alpha distance and squeeze stay distinct where the native config can
+  use them. Zero distance disables both. Positive distances retain their
+  identity across alpha bit depths. Both modes carry their
+  invisible-pixel policy.
+- Operating points also record non-default input color, ICC bytes and
+  configured gain-map bytes. The native input color for the layout is
+  treated as implicit. The native build, pixel contents, layout, job
+  metadata and memory policy are fixed when comparing keys for byte reuse.
+- Modular trees carry the native sectioned-tree policy. Automatic tree
+  learning at effort ≤ 7 distinguishes serial from potentially parallel
+  execution, since a consumer can enable native parallelism independently.
+  Actual ambient worker count and memory-driven tree selection remain
+  job-time facts. The harness pins one worker.
+- Sweep identity records every present expert override. The compute key
+  omits the gather table implementation (`gather_dedup_phase3`) and the
+  `tree_parallel_*` scheduling settings, whose byte equivalence the
+  harness checks. Other expert settings and native effort stay distinct
+  in both keys, including switches that can be inert on particular
+  content. `smart_fanout` is outside the sweep and its existing byte
+  equivalence check remains in the harness.
 
-- raw generic quality — mediated by resolved distance (same code
-  chain; harness proves the plateau pair byte-identical);
-- `gather_dedup_phase3` — upstream-documented byte-neutral (dedup
-  *table implementation*, not the byte-determining sort path); proven
-  by encode pairs with `gather_dedup` both off and on;
-- `tree_parallel_{max_depth, floor, root_threshold,
-  small_image_fallback}` and `smart_fanout` — scheduling-only by
-  upstream design. The harness proves the sequential build; the
-  parallel-build bitstream-equivalence is now ALSO checked on this side
-  by `tests/parallel_determinism.rs` (`--features parallel`, threads
-  1 vs 2/4/ambient). These are not sweep axes.
-
-**Not yet hashed, and byte-affecting: `LosslessConfig::sectioned_trees`**
-(`SectionedTrees::{Auto, Off, On, Hybrid}`, jxl-encoder#96). Every
-`LosslessVariant` builds with the default `Auto`, and `Auto` is
-thread-dependent at effort ≤ 7 on a `parallel` build (upstream policy of
-2026-08-19: sectioned "at effort <= 7 with more than one worker") —
-measured 2026-08-27: `Auto@threads=1 ≡ Off`, `Auto@threads>1 ≡ On`
-(e7: 265,500 B vs 279,016 B on the test image), while `Off`/`On`/`Hybrid`
-are each byte-invariant across thread counts. So the fingerprint contract
-holds for lossless e≤7 **only at threads = 1** until one of: pin a
-thread-invariant mode in `LosslessVariant::build`, add `sectioned_trees`
-as an axis and hash it, or upstream drops the thread arm from `Auto`.
-Open decision on #8.
-
-Everything else output-plausible IS hashed, including every
-search-bound knob (`tree_learn_seeds`, `ans_histogram_strategy_vardct`,
-`gather_dedup`, `use_streaming_dedup`, `lloyd_max_buckets`) and, since
-2026-08-28, the class-conditional alpha knobs (`LossyVariant::alpha` /
-`keep_invisible`, `LosslessVariant::zero_invisible`) — hashed as
-spelled, in both `fingerprint` and `encode_fingerprint`. They are
-byte-inert on input without an alpha plane, which is a property of the
-*image*, not the config; a config-level fingerprint must not merge them
-(the compute-dedup would otherwise skip a real encode on RGBA input).
-
-Under-merge, and how it is handled today: an override equal to its
-effort-derived default (`nb_rcts_to_try: Some(7)` at e7) does not merge
-with `None` under `fingerprint` — by design, that is the per-knobset
-*identity* key (one row per input knobset). The *compute* key is
-`encode_fingerprint`, which hashes `LossyConfig`/`LosslessConfig::
-resolved_profile()` (jxl-encoder exposes the resolved per-effort state
-publicly), so override-equals-default spellings share one encode and
-fan out to their rows. Under-merging at the identity level costs a row,
-never an encode and never correctness.
+Digests generated before this change need regeneration before comparison.
+Existing cell IDs still describe their settings. Run `just sweep-validate`
+to check shared operating-point parity and measured bitstream invariants.
 
 ### 5. Budgeted, ordered, no-silent-caps sweep plans
 
@@ -438,10 +417,6 @@ harness leg with the two-sided check, instead of a slot in `modes_full`.
   reason observed here — the fingerprint work is what surfaced which
   knobs are byte-only. The cheap-shared-state versions belong
   upstream.
-- **Fingerprint under-merge** on override-equals-default spellings is
-  handled at the compute level: `encode_fingerprint` hashes upstream's
-  public `resolved_profile()` (see §4), so aliases encode once. The
-  identity-level `fingerprint` keeps them as separate rows on purpose.
 - **resolve_plan is `__expert`-gated.** Promoting it (and a
   `LosslessConfig`-side introspection of the effort profile) to stable
   needs an API review; nothing blocks it technically.
@@ -461,11 +436,11 @@ harness leg with the two-sided check, instead of a slot in `modes_full`.
   in `modes_full`, by design: on an RGB corpus they are inert, and the
   inert-step gate would be right to say so.
 - The harness pins threads=1 and runs the non-`parallel` build. The
-  `parallel`-build determinism pass now exists
+  `parallel`-build determinism tests
   (`tests/parallel_determinism.rs`, run under `--features parallel` /
   CI's all-features job): lossy e7/e9 and lossless e9 are byte-identical
   at threads 1 vs 2/4/ambient, and so is every explicit
-  `SectionedTrees` mode at e5/e7/e9. The one divergence it found is the
-  default `SectionedTrees::Auto` at lossless e≤7 (see §4) — a policy
-  decision, not a race; that case is documented, not asserted, until the
-  decision is made.
+  `SectionedTrees` mode at e5/e7/e9. At lossless e≤7, the shared
+  fingerprint distinguishes serial from potentially parallel
+  `SectionedTrees::Auto` when the native tree-learning path can use the
+  worker count to choose a different tree policy (see §4).

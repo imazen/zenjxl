@@ -11,7 +11,7 @@
 
 #![cfg(all(feature = "zencodec", feature = "encode", feature = "__expert"))]
 
-use zencodec::encode::EncoderConfig;
+use zencodec::encode::{EncoderConfig, Fidelity};
 use zenjxl::sweep::resolve_distance_for_quality;
 use zenjxl::{DistanceSource, JxlEncodePlan, JxlEncoderConfig, ValidationError};
 
@@ -32,7 +32,7 @@ fn default_plan_is_lossy_distance_1_effort_7() {
 fn quality_resolves_through_the_same_chain_as_the_sweep_module() {
     for q in [5.0_f32, 20.0, 35.0, 50.0, 72.0, 85.0, 95.0, 100.0] {
         let JxlEncodePlan::Lossy(plan) = JxlEncoderConfig::new()
-            .with_generic_quality(q)
+            .with_fidelity(Fidelity::codec_quality(q))
             .resolve_plan()
         else {
             panic!("lossy expected");
@@ -51,7 +51,7 @@ fn quality_resolves_through_the_same_chain_as_the_sweep_module() {
 #[test]
 fn distance_override_bypasses_calibration() {
     let JxlEncodePlan::Lossy(plan) = JxlEncoderConfig::new()
-        .with_generic_quality(85.0)
+        .with_fidelity(Fidelity::codec_quality(85.0))
         .with_distance(2.5)
         .resolve_plan()
     else {
@@ -74,7 +74,7 @@ fn effort_resolves_off_the_stored_config() {
     assert_eq!(plan.effort, 9);
 
     let JxlEncodePlan::Lossless(plan) = JxlEncoderConfig::new()
-        .with_lossless(true)
+        .with_fidelity(Fidelity::Lossless)
         .with_generic_effort(3)
         .resolve_plan()
     else {
@@ -86,9 +86,9 @@ fn effort_resolves_off_the_stored_config() {
 #[test]
 fn lossless_plan_reports_dead_knobs_and_validate_rejects_noise() {
     let cfg = JxlEncoderConfig::new()
-        .with_generic_quality(80.0)
+        .with_fidelity(Fidelity::codec_quality(80.0))
         .with_noise(true)
-        .with_lossless(true);
+        .with_fidelity(Fidelity::Lossless);
     let JxlEncodePlan::Lossless(plan) = cfg.resolve_plan() else {
         panic!("lossless expected");
     };

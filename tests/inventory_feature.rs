@@ -4,7 +4,7 @@ use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 #[cfg(not(feature = "inventory"))]
 #[test]
 fn disabled_inventory_is_typed_unsupported() {
-    use zencodec::{ErrorCategory, RequestError, UnsupportedOperation};
+    use zencodec::errors::{ErrorCategory, RequestError, UnsupportedOperation};
     let err = zenjxl::JxlDecoderConfig::new()
         .job()
         .inventory(b"")
