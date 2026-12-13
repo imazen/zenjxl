@@ -53,6 +53,11 @@
   `validation/collections/Cargo.toml`, and `fuzz/Cargo.toml` to `5d9c78a4`
   (unconditional `#![forbid(unsafe_code)]`, with the `allow-unsafe` feature
   removed).
+- Aligned probe ICC cap with structural inventory (`16 MiB`, preserving the
+  `64 MiB` parsing budget) and added header-only trailing box scanning for
+  one-shot animation decodes so trailing `Exif`, `xml `, `jhgm`, and `hCdR`
+  metadata match `AnimationFrameDecoder` and structural inventory while
+  preserving the first frame when later frames are incomplete.
 
 ### Earlier changes
 
