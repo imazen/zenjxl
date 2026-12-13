@@ -2139,3 +2139,139 @@ fn opt_in_how_far_decode_progress_across_decode_push_incremental_and_animation()
         assert_eq!(spy.splits.load(Ordering::Relaxed), 0);
     }
 }
+
+#[cfg(feature = "threads")]
+#[test]
+fn multithreaded_batched_streaming_parity_progress_and_preview_split() {
+    use std::sync::atomic::AtomicU64;
+    use zencodec::how_far::{self, Execution, PhaseSpec, PlanError, Report, Total};
+
+    struct CountingPulse {
+        units: AtomicU64,
+        splits: AtomicUsize,
+        totals: AtomicUsize,
+        last_total: AtomicU64,
+    }
+
+    impl Stop for CountingPulse {
+        fn check(&self) -> Result<(), StopReason> {
+            Ok(())
+        }
+    }
+
+    impl Report for CountingPulse {
+        fn advance(&self, delta: u64) {
+            self.units.fetch_add(delta, Ordering::AcqRel);
+        }
+        fn may_report(&self) -> bool {
+            true
+        }
+    }
+
+    impl Pulse for CountingPulse {
+        fn split(
+            &self,
+            _: Execution,
+            _: &[PhaseSpec<'_>],
+        ) -> Result<Vec<how_far::Child<'_>>, PlanError> {
+            self.splits.fetch_add(1, Ordering::AcqRel);
+            Err(PlanError::Unsupported)
+        }
+        fn set_total(&self, total: Total) -> Result<(), PlanError> {
+            self.totals.fetch_add(1, Ordering::AcqRel);
+            let n = match total {
+                Total::Exact(n) | Total::Estimated(n) => n,
+                _ => 0,
+            };
+            self.last_total.store(n, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+
+    // Bordered multi-group VarDCT (35 groups) + borderless multi-group Inline Modular (6 groups).
+    for fixture in [
+        "resources/test/cafe_web_q80.jxl",
+        "resources/test/green_queen_modular_e3.jxl",
+    ] {
+        let bytes = decoder_resource(fixture);
+        let expected = JxlDecoderConfig::new()
+            .job()
+            .with_limits(ResourceLimits::none().with_threading(ThreadingPolicy::Sequential))
+            .decoder(Cow::Borrowed(&bytes), &[])
+            .unwrap()
+            .decode()
+            .unwrap()
+            .pixels()
+            .to_contiguous_bytes()
+            .unwrap()
+            .into_owned();
+
+        // 1. Plain sink (accepts_provisional == false): enables batched parallel
+        //    streaming, emits 0 provisional batches, reports exact progress units,
+        //    and matches sequential one-shot pixels bit-for-bit.
+        pool.install(|| {
+            let pulse = CountingPulse {
+                units: AtomicU64::new(0),
+                splits: AtomicUsize::new(0),
+                totals: AtomicUsize::new(0),
+                last_total: AtomicU64::new(0),
+            };
+            let mut sink = RecordingSink::new(false, true);
+            let mut inc = JxlDecoderConfig::new()
+                .job()
+                .with_limits(ResourceLimits::none().with_threading(ThreadingPolicy::Parallel))
+                .incremental_decoder(&[]);
+            let mut pos = 0usize;
+            let mut saw_mid_batch_progress = false;
+            loop {
+                let end = (pos + 4096).min(bytes.len());
+                let input = if end == bytes.len() {
+                    Input::new(pos as u64, &bytes[pos..end]).with_total_len(bytes.len() as u64)
+                } else {
+                    Input::new(pos as u64, &bytes[pos..end])
+                };
+                let p = inc.step(input, &mut sink, Some(&pulse)).unwrap();
+                pos += p.consumed;
+                let total = pulse.last_total.load(Ordering::Acquire);
+                let done = pulse.units.load(Ordering::Acquire);
+                if total > 0 && done > 1 && done < total.saturating_sub(1) {
+                    saw_mid_batch_progress = true;
+                }
+                if matches!(p.event, Event::Done(_)) {
+                    break;
+                }
+            }
+            let total = pulse.last_total.load(Ordering::Acquire);
+            assert!(
+                saw_mid_batch_progress,
+                "{fixture}: expected real partial parallel batch progress before Done"
+            );
+            assert_eq!(pulse.units.load(Ordering::Acquire), total);
+            assert_eq!(pulse.totals.load(Ordering::Acquire), 1);
+            assert_eq!(pulse.splits.load(Ordering::Acquire), 0);
+            assert_eq!(sink.provisional_batches, 0);
+            assert_eq!(sink.final_buf, expected, "{fixture}: pixel parity mismatch");
+        });
+
+        // 2. Provisional sink (accepts_provisional == true): keeps batched parallel
+        //    streaming disabled so flush_pixels previews succeed without error and
+        //    deliver exact final pixels.
+        pool.install(|| {
+            let mut sink = RecordingSink::new(true, false);
+            let mut inc = JxlDecoderConfig::new()
+                .job()
+                .with_limits(ResourceLimits::none().with_threading(ThreadingPolicy::Parallel))
+                .incremental_decoder(&[]);
+            let _ = drive_incremental_chunks(&mut inc, &bytes, 4096, &mut sink, None).unwrap();
+            assert_eq!(
+                sink.final_buf, expected,
+                "{fixture}: provisional sink final pixel parity mismatch"
+            );
+        });
+    }
+}

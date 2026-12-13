@@ -983,6 +983,10 @@ impl JxlIncrementalDecoder {
             );
             let mut stream = StreamSliceInput::new(prefix, slice_for_step, eof);
             let core = self.core.as_mut().expect("core initialized");
+            // When intermediate previews are not requested, batch single-pass
+            // multi-group HF sections for parallel decode/render instead of
+            // locking the frame to the sequential incremental renderer.
+            core.set_parallel_streaming_batches(!self.accepts_provisional);
             let r = Self::process_core(
                 core,
                 &mut stream,
