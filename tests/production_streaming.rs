@@ -1594,3 +1594,225 @@ fn qualification_fixtures_parity_event_order_http_and_workers() {
         );
     }
 }
+
+#[test]
+fn level5_still_replay_gain_map_reconstruct_and_animation_sink_regressions() {
+    use zencodec::errors::CategorizedError as _;
+    use zencodec::gainmap::GainMapRender;
+    use zenjxl::{GainMapBundle, append_gain_map_box};
+
+    // 1. Level-10 still job receiving an animated JXL must replay the buffered
+    //    header prefix under Level-5 conformance and match one-shot `decode()`
+    //    byte-for-byte across complete and chunked delivery.
+    {
+        let anim_jxl = decoder_resource("resources/test/ooo_jxlp_multiframe.jxl");
+        let cfg =
+            JxlDecoderConfig::new().with_max_still_codestream_level(JxlCodestreamLevel::Level10);
+        let oneshot = cfg
+            .clone()
+            .job()
+            .decoder(Cow::Borrowed(&anim_jxl), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let expected = oneshot.pixels().to_contiguous_bytes().unwrap().into_owned();
+
+        for chunk in [13usize, 64, anim_jxl.len()] {
+            let mut inc = cfg.clone().job().incremental_decoder(&[]);
+            let mut sink = RecordingSink::new(false, true);
+            let (out_info, _) =
+                drive_incremental_chunks(&mut inc, &anim_jxl, chunk, &mut sink, None).unwrap();
+            assert_eq!(
+                (out_info.width, out_info.height),
+                (oneshot.width(), oneshot.height()),
+                "Level-10->5 replay chunk={chunk}"
+            );
+            assert_eq!(
+                sink.final_buf, expected,
+                "Level-10->5 replay chunk={chunk} pixels diverged"
+            );
+        }
+    }
+
+    // 2. Incremental GainMapRender::Components and deferred GainMapRender::ReconstructHdr
+    //    (with Preserve and Correct orientation on an oriented base + trailing `jhgm` box).
+    {
+        let base_oriented = include_bytes!("fixtures/orientation5_transpose.jxl");
+        let gain_map_codestream = encode_test_jxl(16, 16, true);
+        let mut params = zenmeta::gainmap::IsoGainMapRecord::default();
+        params.alternate_hdr_headroom = 1.0;
+        for ch in &mut params.channels {
+            ch.max = 1.0;
+        }
+        let metadata = zenmeta::gainmap::serialize_iso21496_fmt(
+            &params,
+            zenmeta::gainmap::Iso21496Format::JxlJhgm,
+        )
+        .unwrap();
+        let bundle = GainMapBundle {
+            metadata,
+            color_encoding: None,
+            alt_icc_compressed: None,
+            gain_map_codestream,
+        };
+        let jhgm_jxl =
+            append_gain_map_box(base_oriented, &bundle.serialize()).expect("append jhgm box");
+
+        // 2a. Components: base pixels + decoded gain map extras match one-shot.
+        let comp_oneshot = JxlDecoderConfig::new()
+            .job()
+            .with_gain_map_render(GainMapRender::Components)
+            .decoder(Cow::Borrowed(&jhgm_jxl), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let mut comp_inc = JxlDecoderConfig::new()
+            .job()
+            .with_gain_map_render(GainMapRender::Components)
+            .incremental_decoder(&[]);
+        assert!(comp_inc.take_details().is_none());
+        let mut comp_sink = RecordingSink::new(false, false);
+        drive_incremental_chunks(&mut comp_inc, &jhgm_jxl, 97, &mut comp_sink, None).unwrap();
+        assert_eq!(
+            comp_sink.final_buf,
+            comp_oneshot
+                .pixels()
+                .to_contiguous_bytes()
+                .unwrap()
+                .as_ref()
+        );
+        let details = comp_inc.take_details().expect("details after Done");
+        assert!(
+            details
+                .extensions
+                .get::<zencodec::gainmap::GainMapSource>()
+                .is_some()
+        );
+        assert!(
+            details
+                .extensions
+                .get::<zencodec::decode::DecodedGainMap>()
+                .is_some()
+        );
+        assert!(comp_inc.take_details().is_none(), "details taken once");
+
+        // 2b. ReconstructHdr (when `reconstruct-hdr` enabled): deferred until trailing
+        //     `jhgm`, reports `streams_before_eof() == Some(false)`, matches one-shot
+        //     under both Preserve and Correct orientation.
+        #[cfg(feature = "reconstruct-hdr")]
+        for hint in [OrientationHint::Preserve, OrientationHint::Correct] {
+            let hdr_oneshot = JxlDecoderConfig::new()
+                .job()
+                .with_orientation(hint)
+                .with_gain_map_render(GainMapRender::ReconstructHdr {
+                    target_headroom: Some(1.0),
+                })
+                .decoder(Cow::Borrowed(&jhgm_jxl), &[])
+                .unwrap()
+                .decode()
+                .unwrap();
+            let mut hdr_inc = JxlDecoderConfig::new()
+                .job()
+                .with_orientation(hint)
+                .with_gain_map_render(GainMapRender::ReconstructHdr {
+                    target_headroom: Some(1.0),
+                })
+                .incremental_decoder(&[]);
+            let mut hdr_sink = RecordingSink::new(false, true);
+            let (out_info, events) =
+                drive_incremental_chunks(&mut hdr_inc, &jhgm_jxl, 113, &mut hdr_sink, None)
+                    .unwrap();
+            assert_eq!(
+                hdr_inc.streams_before_eof(),
+                Some(false),
+                "ReconstructHdr must defer final rows for trailing jhgm ({hint:?})"
+            );
+            assert!(events.contains(&EventKind::Updated));
+            assert_eq!(
+                (out_info.width, out_info.height),
+                (hdr_oneshot.width(), hdr_oneshot.height())
+            );
+            assert_eq!(
+                hdr_sink.final_buf,
+                hdr_oneshot.pixels().to_contiguous_bytes().unwrap().as_ref(),
+                "ReconstructHdr incremental diverged from one-shot ({hint:?})"
+            );
+            assert_eq!(
+                hdr_inc.info().unwrap().source_color.content_light_level,
+                hdr_oneshot.info().source_color.content_light_level
+            );
+        }
+    }
+
+    // 3. Animation `render_next_frame_to_sink` with OrientationHint::Correct and
+    //    borrowed non-shareable `Pulse` (live parity + pre-cancelled TimedOut).
+    {
+        let oriented = include_bytes!("fixtures/orientation5_transpose.jxl");
+        let mut owned_anim = JxlDecoderConfig::new()
+            .job()
+            .with_orientation(OrientationHint::Correct)
+            .animation_frame_decoder(Cow::Borrowed(oriented.as_slice()), &[])
+            .unwrap();
+        let expected = owned_anim
+            .render_next_frame_owned(None)
+            .unwrap()
+            .unwrap()
+            .pixels()
+            .to_contiguous_bytes()
+            .unwrap()
+            .into_owned();
+
+        let mut sink_anim = JxlDecoderConfig::new()
+            .job()
+            .with_orientation(OrientationHint::Correct)
+            .animation_frame_decoder(Cow::Borrowed(oriented.as_slice()), &[])
+            .unwrap();
+        let live_stop = CountingStop::new(None, StopReason::Cancelled);
+        let live_pulse = StopOnly::borrowed(&live_stop);
+        let mut sink = RecordingSink::new(false, true);
+        let frame_info = sink_anim
+            .render_next_frame_to_sink(Some(&live_pulse), &mut sink)
+            .unwrap()
+            .expect("frame 0");
+        assert_eq!((frame_info.width, frame_info.height), (256, 100));
+        assert_eq!(sink.final_buf, expected);
+        assert!(sink.finished);
+        assert!(
+            sink_anim
+                .render_next_frame_to_sink(Some(&live_pulse), &mut RecordingSink::new(false, true))
+                .unwrap()
+                .is_none()
+        );
+
+        let mut timed_anim = JxlDecoderConfig::new()
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(oriented.as_slice()), &[])
+            .unwrap();
+        let timed_stop = CountingStop::new(Some(1), StopReason::TimedOut);
+        let timed_pulse = StopOnly::borrowed(&timed_stop);
+        let err = timed_anim
+            .render_next_frame_to_sink(Some(&timed_pulse), &mut RecordingSink::new(false, true))
+            .unwrap_err();
+        assert_eq!(
+            err.error().category(),
+            ErrorCategory::Stopped(StopReason::TimedOut)
+        );
+    }
+
+    // 4. `without_cms()` opt-out on sRGB and `JxlError::Cancelled(TimedOut)` category.
+    {
+        let srgb = encode_test_jxl(16, 16, true);
+        let out = JxlDecoderConfig::new()
+            .without_cms()
+            .job()
+            .decoder(Cow::Borrowed(&srgb), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!((out.width(), out.height()), (16, 16));
+        assert_eq!(
+            JxlError::Cancelled(StopReason::TimedOut).category(),
+            ErrorCategory::Stopped(StopReason::TimedOut)
+        );
+    }
+}
