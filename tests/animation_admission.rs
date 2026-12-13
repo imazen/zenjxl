@@ -9,8 +9,8 @@ use jxl::api::{JxlDecoder, JxlDecoderLimits, JxlDecoderOptions, ProcessingResult
 use zencodec::decode::{
     AnimationFrameDecoder, DecodeJob, DecodeRowSink, DecoderConfig, RowStrip, SinkError,
 };
-use zencodec::errors::{ErrorCategory, InvalidKind, LimitKind, RequestError, ResourceError};
-use zencodec::how_far::{PlanError, Stop, StopOnly, StopReason};
+use zencodec::errors::{ErrorCategory, LimitKind, ResourceError};
+use zencodec::how_far::{Stop, StopOnly, StopReason};
 use zencodec::{At, CodecError, ResourceLimits, SharedPulse};
 use zenjxl::{JxlDecoderConfig, JxlError};
 
@@ -352,69 +352,122 @@ fn animation_retains_job_and_call_stop_reasons_before_and_during_work() {
 }
 
 #[test]
-fn nonshareable_render_pulse_refuses_eager_work_without_consuming_a_frame() {
+fn nonshareable_render_pulse_honors_preflight_in_flight_cached_and_live_paths() {
     let data = fixture();
+    // Reference frames decoded without per-call stop.
+    let mut ref_dec = config(HEADERS)
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(&data), &[])
+        .unwrap();
+    let mut ref_frames = Vec::new();
+    while let Some(frame) = ref_dec.render_next_frame_owned(None).unwrap() {
+        ref_frames.push(frame);
+    }
+    let total_frames = ref_frames.len() as u32;
+    assert!(total_frames >= 2);
+    assert_eq!(ref_dec.frame_count(), Some(total_frames));
+
     for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+        // 1. Preflight stop on a borrowed non-shareable pulse refuses before
+        //    entering native eager work; handle remains clean and retries succeed
+        //    using a live borrowed non-shareable pulse.
         let job_stop = StopAfter::new(usize::MAX, reason);
         let mut decoder = config(HEADERS)
             .job()
             .with_pulse(SharedPulse::new(StopOnly::new(job_stop.clone())))
             .animation_frame_decoder(Cow::Borrowed(&data), &[])
             .unwrap();
-        let job_before = job_stop.remaining();
-        // Alive at admission, but would stop about the start of native work.
-        let changing = StopAfter::new(4, reason);
-        let borrowed = StopOnly::borrowed(&changing);
+        let pre_tripped = StopAfter::new(0, reason);
+        let borrowed_tripped = StopOnly::borrowed(&pre_tripped);
         for error in [
-            decoder.render_next_frame(Some(&borrowed)).err().unwrap(),
             decoder
-                .render_next_frame_owned(Some(&borrowed))
+                .render_next_frame(Some(&borrowed_tripped))
+                .err()
+                .unwrap(),
+            decoder
+                .render_next_frame_owned(Some(&borrowed_tripped))
                 .unwrap_err(),
             decoder
-                .render_next_frame_to_sink(Some(&borrowed), &mut NoRows)
+                .render_next_frame_to_sink(Some(&borrowed_tripped), &mut NoRows)
                 .unwrap_err(),
         ] {
-            assert_eq!(
-                error.error().category(),
-                ErrorCategory::Request(RequestError::Invalid(InvalidKind::Parameters))
-            );
-            assert_eq!(
-                zencodec::find_cause::<PlanError>(&error),
-                Some(&PlanError::NotShareable)
-            );
+            assert_stop(error, reason);
         }
-        assert_eq!(job_stop.remaining(), job_before - 3);
-        assert_eq!(changing.remaining(), 1);
         assert_eq!(decoder.frame_count(), None);
-        assert!(changing.check().is_ok());
-        assert_eq!(changing.check(), Err(reason));
 
-        // Refusal happened before eager decode, so a supported retry can use
-        // the full original header allowance and deliver frame zero.
-        let first = decoder.render_next_frame_owned(None).unwrap().unwrap();
+        // Live non-shareable borrowed pulse decodes exact frame 0 and preserves
+        // immutable frame_count across frame consumption.
+        let live_stop = StopAfter::new(usize::MAX, reason);
+        let live_before = live_stop.remaining();
+        let borrowed_live = StopOnly::borrowed(&live_stop);
+        let first = decoder
+            .render_next_frame_owned(Some(&borrowed_live))
+            .unwrap()
+            .unwrap();
         assert_eq!(first.frame_index(), 0);
+        assert_eq!(
+            first.pixels().to_contiguous_bytes().unwrap().as_ref(),
+            ref_frames[0]
+                .pixels()
+                .to_contiguous_bytes()
+                .unwrap()
+                .as_ref()
+        );
+        assert!(
+            live_stop.remaining() < live_before - 2,
+            "borrowed non-shareable pulse must be polled inside native eager decode"
+        );
+        assert_eq!(decoder.frame_count(), Some(total_frames));
+
+        // 2. Cached-frame stop on a borrowed non-shareable pulse does not consume
+        //    the next buffered frame or poison the handle; retrying live delivers it.
         assert_stop(
             decoder
-                .render_next_frame_owned(Some(&borrowed))
+                .render_next_frame_owned(Some(&borrowed_tripped))
                 .unwrap_err(),
             reason,
         );
-        changing.allow(1);
+        assert_eq!(decoder.frame_count(), Some(total_frames));
         let next = decoder
-            .render_next_frame_owned(Some(&borrowed))
+            .render_next_frame_owned(Some(&borrowed_live))
             .unwrap()
             .unwrap();
         assert_eq!(next.frame_index(), 1);
+        assert_eq!(
+            next.pixels().to_contiguous_bytes().unwrap().as_ref(),
+            ref_frames[1]
+                .pixels()
+                .to_contiguous_bytes()
+                .unwrap()
+                .as_ref()
+        );
+        assert_eq!(decoder.frame_count(), Some(total_frames));
 
-        let mut owned = config(HEADERS)
+        // 3. In-flight native cancellation with a borrowed non-shareable pulse
+        //    (alive at preflight, tripping inside actual native decode): surfaces
+        //    the exact original StopReason and leaves the handle terminally failed
+        //    so subsequent calls cannot restart native header-work accounting.
+        let mut inflight = config(HEADERS)
             .job()
             .animation_frame_decoder(Cow::Borrowed(&data), &[])
             .unwrap();
-        let same_deadline = StopOnly::new(StopAfter::new(4, reason));
+        let trip_mid = StopAfter::new(4, reason);
+        let borrowed_mid = StopOnly::borrowed(&trip_mid);
         assert_stop(
-            owned
-                .render_next_frame_owned(Some(&same_deadline))
+            inflight
+                .render_next_frame_owned(Some(&borrowed_mid))
                 .unwrap_err(),
+            reason,
+        );
+        assert_eq!(trip_mid.remaining(), 0, "stop must trip inside native work");
+        assert_eq!(inflight.frame_count(), None);
+        // Terminal after native mutation: even a live pulse or None returns the same stop.
+        assert_stop(inflight.render_next_frame_owned(None).unwrap_err(), reason);
+        assert_stop(
+            inflight
+                .render_next_frame(Some(&borrowed_live))
+                .err()
+                .unwrap(),
             reason,
         );
     }
