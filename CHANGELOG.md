@@ -49,6 +49,10 @@
   `Cargo.toml`, `validation/collections/Cargo.toml`, and `fuzz/Cargo.toml` to
   public `imazen/zenjxl-decoder` (`e2cb1948`), and synced all five shared
   contract pins in `fuzz/Cargo.toml`.
+- Advanced the public `imazen/zenjxl-decoder` pin across `Cargo.toml`,
+  `validation/collections/Cargo.toml`, and `fuzz/Cargo.toml` to `5d9c78a4`
+  (unconditional `#![forbid(unsafe_code)]`, with the `allow-unsafe` feature
+  removed).
 
 ### Earlier changes
 
