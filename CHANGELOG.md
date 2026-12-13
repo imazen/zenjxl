@@ -16,6 +16,40 @@
   base orientation. The final byte permutation retains HDR metadata and
   color provenance.
 
+### Native streaming decode, opt-in `how-far` progress, and default LCMS
+
+- Replaced `WholeFileIncremental` with a native sans-I/O `JxlIncrementalDecoder`
+  backed directly by `zenjxl-decoder` (`e2cb1948`), sharing format negotiation,
+  orientation, metadata, gain-map reconstruction, and resource admission across
+  `decode`, `push_decoder`, and incremental delivery. Compatible layouts write
+  directly into caller/sink storage without a redundant whole-output copy;
+  container F32 HDR/gain-map decodes defer final sample clamping until trailing
+  `hCdR`/`jhgm` boxes resolve. Pull-based `StreamingDecode` remains unsupported
+  (advertises `false`, returns typed `RowLevelDecode`), and composited
+  animation decoding continues to decode frames eagerly on first render to
+  preserve atomic admission and frame-count contracts.
+- Enabled opt-in batched parallel streaming (`parallel_streaming_batches`) when
+  the sink declines intermediate previews for eligible multi-group single-pass
+  frames once their dependencies arrive, eliminating 1-thread incremental
+  backpressure on multithreaded streams while preserving bit-exact progressive
+  LF/AC preview passes for opted-in sinks.
+- Wired borrowed per-step `&dyn Pulse` and retained `SharedPulse` directly into
+  native header, frame, and trailing-box checkpoints (`Cancelled` vs `TimedOut`
+  preserved through `whereat::At<JxlError>`), removing the `NotShareable`
+  refusal on synchronous decode and animation paths.
+- Added opt-in `how-far` progress reporting across `decode`, `push_decoder`,
+  `JxlIncrementalDecoder`, and `JxlAnimationFrameDecoder` backed by real
+  completed HF `(group, pass)` work units (no byte-only advances; progress
+  reporting is bypassed when `may_report()` is `false`, and caller phase
+  ownership is preserved).
+- Enabled pure-Rust `lcms` color management by default (`cms` feature, pluggable
+  via `JxlDecoderConfig::with_cms` / `without_cms`) with 0-byte RGBA8 parity
+  against `djxl` v0.12 on Level-10 CMYK streams.
+- Advanced `jxl-encoder` to `7b806f0d`, aligned `zenjxl-decoder` pins across
+  `Cargo.toml`, `validation/collections/Cargo.toml`, and `fuzz/Cargo.toml` to
+  public `imazen/zenjxl-decoder` (`e2cb1948`), and synced all five shared
+  contract pins in `fuzz/Cargo.toml`.
+
 ### Earlier changes
 
 - Upgrade `archmage` dev-dependency to `0.9.33`, advance `[patch.crates-io]`

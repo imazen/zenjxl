@@ -165,7 +165,7 @@ on completion.
 
 ## Features
 
-**Decode** -- `probe()` returns `JxlInfo` with dimensions, bit depth, ICC profile, CICP signaling, EXIF orientation, raw EXIF/XMP bytes, extra channel metadata, HDR tone mapping fields, preview size, and gain map bundles. `decode()` returns a `PixelBuf` with automatic format negotiation. `decode_with_parallel()` enables multithreaded decoding; `decode_with_options()` adds cancellation via `enough::Stop`.
+**Decode** -- `probe()` returns `JxlInfo` with dimensions, bit depth, ICC profile, CICP signaling, EXIF orientation, raw EXIF/XMP bytes, extra channel metadata, HDR tone mapping fields, preview size, and gain map bundles. `decode()` returns a `PixelBuf` with automatic format negotiation. `decode_with_parallel()` enables multithreaded decoding; `decode_with_options()` adds cancellation via `enough::Stop`. With the `zencodec` feature, `JxlDecoderConfig` provides unified native one-shot decode, direct-sink `push_decoder`, sans-I/O `IncrementalDecode` (with batched parallel HF decoding when previews are not requested and opt-in progressive previews), and composited animation decoding with borrowed `how-far` `Pulse` cancellation and progress reporting. Pull-based `StreamingDecode` is not implemented (advertises `false` and returns typed `RowLevelDecode` unsupported), and the composited animation iterator decodes all frames up front on first render to preserve atomic admission and frame-count semantics. Pure-Rust [`lcms`](https://crates.io/crates/lcms) color management (`cms` feature) is enabled by default for ICC/CMYK profiles and can be replaced or disabled via `with_cms()` / `without_cms()`.
 
 **Encode** -- Convenience functions for RGB, RGBA, BGRA, and grayscale u8 data in both lossy (VarDCT) and lossless (modular) modes. `calibrated_jxl_quality()` maps a 0--100 quality scale to JXL distance. Container utilities (`append_gain_map_box`, `is_bare_codestream`, `is_container`) for gain map authoring.
 
@@ -179,14 +179,18 @@ on completion.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `decode` | yes | JPEG XL decoding via [zenjxl-decoder](https://github.com/imazen/zenjxl-decoder) |
+| `decode` | yes | JPEG XL decoding via [zenjxl-decoder](https://github.com/imazen/zenjxl-decoder) (with `brob` compressed metadata) |
 | `encode` | yes | JPEG XL encoding via [jxl-encoder](https://github.com/imazen/jxl-encoder) — lossless (modular) + lossy (VarDCT) |
+| `cms` | yes | Pure-Rust [`lcms`](https://crates.io/crates/lcms) default color management for XYB+ICC and CMYK (requires `decode`; pluggable via `with_cms`) |
 | `threads` | no | Multithreaded decoding via rayon (requires `decode`) |
 | `parallel` | no | Per-frame parallelism inside the encoder via rayon (requires `encode`) |
 | `butteraugli-loop` | no | Perceptual quality tuning during encode (requires `encode`) |
 | `jpeg-lossy` | no | Lossy JPEG → JXL recompression to a quality target (requires `encode` + `decode`) |
-| `zencodec` | no | Config/Job/Executor trait integration for zen codec pipelines |
+| `zencodec` | no | Config/Job/Executor trait integration (one-shot, push, native incremental streaming, animation, `how-far` Pulse) |
 | `reconstruct-hdr` | no | Native HDR reconstruction from SDR-base gain maps in the zencodec adapter (requires `zencodec` + `decode`) |
+| `inventory` | no | Container box/metadata inventory without pixel decoding (requires `zencodec` + `decode`) |
+| `collections` | no | Checked multi-frame/layer collection decoding (requires `zencodec` + `decode`) |
+| `metadata-rewrite` | no | Codec-owned container metadata rewrite planner via `zenmeta` (no encoder or decoder required) |
 
 > The `__expert` feature forwards jxl-encoder's internal-parameter escape hatch (used for picker training and codec-calibration sweeps). It is private and unstable — anything reachable through it can change without a semver bump, so don't depend on it in production.
 
