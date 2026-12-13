@@ -108,8 +108,6 @@ struct ScanOut {
     end: Result<u64, String>,
     /// The scan had parsed an `Exif` box by the time it finished.
     exif_seen: bool,
-    /// More than one visible frame: a one-shot decode stops after the first.
-    animated: bool,
 }
 
 /// Drive `zenjxl-decoder` through a header-only scan: frame headers and TOCs
@@ -137,13 +135,11 @@ fn scan(
         Ok(ScanOut {
             end: Err(format!("{what}: {msg}")),
             exif_seen: false,
-            animated: false,
         })
     };
     let truncated = |what: &str| ScanOut {
         end: Err(format!("truncated in {what}")),
         exif_seen: false,
-        animated: false,
     };
     let decoder = JxlDecoder::<states::Initialized>::new(options);
     let mut decoder = match decoder.process(&mut input) {
@@ -191,7 +187,6 @@ fn scan(
     Ok(ScanOut {
         end,
         exif_seen: decoder.exif().is_some(),
-        animated: decoder.scanned_frames().len() > 1,
     })
 }
 
@@ -430,8 +425,6 @@ struct Walker<'a> {
     version: u32,
     index: usize,
     complete: bool,
-    /// More than one visible frame (see [`ScanOut::animated`]).
-    animated: bool,
     /// Codestream bytes carried by the codestream boxes walked so far.
     cs_before: u64,
     fail_at: Option<(u64, String)>,
@@ -542,7 +535,6 @@ pub(crate) fn walk(
     )?;
 
     let out = scan(data, cfg.max_memory, stop)?;
-    let animated = out.animated;
     let (end, end_note) = match out.end {
         Ok(e) => (Some(e), None),
         Err(why) => (None, Some(format!("codestream end not located ({why})"))),
@@ -562,7 +554,6 @@ pub(crate) fn walk(
         version: 0,
         index: 0,
         complete: false,
-        animated,
         cs_before: 0,
         fail_at: None,
         consumed: Vec::new(),
@@ -999,12 +990,8 @@ impl Walker<'_> {
             v.disposition = Disposition::Unreferenced;
             v.detail = Some(join(
                 note,
-                "the codestream had already ended; the decoder enters this box but reads none \
-                 of it",
-            ));
-            self.phase = Phase::Dead(format!(
-                "never read: the box parser stops at the codestream box at offset {}",
-                raw.start
+                "the codestream had already ended; the decoder skips this box's payload and \
+                 reads the boxes after it",
             ));
             return v;
         }
@@ -1029,28 +1016,14 @@ impl Walker<'_> {
             _ => pe,
         };
         if used_end < pe {
-            // Junk after the codestream inside the box: the decoder never
-            // reads it, and never advances to the boxes after this one.
+            // Junk after the codestream inside the box: the decoder skips it
+            // and carries on with the boxes after this one.
             v.split = Some((
                 raw.start + raw.header,
                 split_children(raw, ps, used_end, pe),
             ));
-            self.phase = Phase::Dead(format!(
-                "not reliably read: the codestream box at offset {} holds bytes after the \
-                 codestream, and the decoder then parses the boxes after it only for some \
-                 layouts (measured: small junk tails read them, others do not)",
-                raw.start
-            ));
-        } else if self.animated {
-            // A one-shot decode of an animation stops after its first frame.
-            self.phase = Phase::Dead(
-                "only AnimationFrameDecoder surfaces boxes after an animation's codestream; \
-                 the one-shot decode reads them only when its pixel pass happens to reach them"
-                    .to_string(),
-            );
-        } else {
-            self.phase = Phase::Drain;
         }
+        self.phase = Phase::Drain;
         v
     }
 

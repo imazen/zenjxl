@@ -1340,7 +1340,8 @@ pub(crate) fn probe_output_with_cms(
         options.adjust_orientation = adjust_orientation;
         cms.apply(&mut options);
         // Only header parsing is needed. Bound header and ICC allocations.
-        options.limits.max_icc_size = Some(1 << 20);
+        // 16 MiB ICC matches inventory and admits large valid embedded profiles.
+        options.limits.max_icc_size = Some(16 << 20);
         options.limits.max_memory_bytes = Some(64 << 20);
         options.limits.max_tree_size = Some(1 << 16);
         options.limits.max_patches = Some(0);
@@ -1539,6 +1540,13 @@ pub(crate) fn decode_with_still_admission_and_cms(
     };
     // Phase 1: parse header
     let mut input = data;
+    let mut trailing_options = JxlDecoderOptions::default().with_scan_frames_only(true);
+    {
+        let base_opts = make_options();
+        trailing_options.limits = base_opts.limits;
+        trailing_options.stop = base_opts.stop;
+        trailing_options.adjust_orientation = base_opts.adjust_orientation;
+    }
     let mut decoder = read_header_with_stop(&mut input, make_options, admission, step_stop)?;
     let meta = configure_decoder_header(&mut decoder, preferred, limits, cms.has_cms(), true)?;
 
@@ -1550,6 +1558,7 @@ pub(crate) fn decode_with_still_admission_and_cms(
     finish_decoded_frame(
         final_decoder,
         &mut input,
+        Some((data, trailing_options)),
         buf,
         meta,
         stop.as_deref(),
@@ -1616,9 +1625,98 @@ pub(crate) fn decode_frame_to_storage(
     Ok((buf, final_decoder))
 }
 
+/// Read an animation's trailing metadata without decoding later frames.
+/// The scan carries the same configured limits and cancellation token as the
+/// first-frame decode. The caller preserves the decoded first frame if later
+/// framing is malformed; cancellation and resource failures remain errors.
+#[allow(clippy::type_complexity)]
+fn scan_trailing_boxes(
+    data: &[u8],
+    options: JxlDecoderOptions,
+    step_stop: Option<&dyn enough::Stop>,
+) -> Result<
+    (
+        Option<jxl::api::GainMapBundle>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    ),
+    At<JxlError>,
+> {
+    use jxl::api::states;
+    let mut input = data;
+    let decoder = JxlDecoder::<states::Initialized>::new(options);
+    let init_res = match step_stop {
+        Some(s) => decoder.process_with_stop(&mut input, s),
+        None => decoder.process(&mut input),
+    }
+    .map_err(|e| e.map_error(map_err))?;
+    let ProcessingResult::Complete {
+        result: mut decoder,
+    } = init_res
+    else {
+        return Err(whereat::at!(JxlError::UnexpectedEof(
+            "animation metadata header".into()
+        )));
+    };
+    while decoder.has_more_frames() {
+        let frame_res = match step_stop {
+            Some(s) => decoder.process_with_stop(&mut input, s),
+            None => decoder.process(&mut input),
+        }
+        .map_err(|e| e.map_error(map_err))?;
+        let ProcessingResult::Complete { result: with_frame } = frame_res else {
+            return Err(whereat::at!(JxlError::UnexpectedEof(
+                "animation frame header".into()
+            )));
+        };
+        let skip_res = match step_stop {
+            Some(s) => with_frame.skip_frame_with_stop(&mut input, s),
+            None => with_frame.skip_frame(&mut input),
+        }
+        .map_err(|e| e.map_error(map_err))?;
+        let ProcessingResult::Complete { result } = skip_res else {
+            return Err(whereat::at!(JxlError::UnexpectedEof(
+                "animation frame sections".into()
+            )));
+        };
+        decoder = result;
+    }
+    let (mut gm, mut ex, mut xm, mut hcdr) = (
+        decoder.take_gain_map(),
+        decoder.take_exif(),
+        decoder.take_xmp(),
+        decoder.take_hcdr(),
+    );
+    let drain_res = match step_stop {
+        Some(s) => decoder.process_with_stop(&mut input, s),
+        None => decoder.process(&mut input),
+    }
+    .map_err(|e| e.map_error(map_err))?;
+    match drain_res {
+        ProcessingResult::Complete { result: mut d } => {
+            gm = d.take_gain_map().or(gm);
+            ex = d.take_exif().or(ex);
+            xm = d.take_xmp().or(xm);
+            hcdr = hcdr.or_else(|| d.take_hcdr());
+        }
+        ProcessingResult::NeedsMoreInput {
+            fallback: mut d, ..
+        } => {
+            gm = d.take_gain_map().or(gm);
+            ex = d.take_exif().or(ex);
+            xm = d.take_xmp().or(xm);
+            hcdr = hcdr.or_else(|| d.take_hcdr());
+        }
+    }
+    Ok((gm, ex, xm, hcdr))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_decoded_frame(
     mut final_decoder: JxlDecoder<WithImageInfo>,
     input: &mut &[u8],
+    trailing_scan: Option<(&[u8], JxlDecoderOptions)>,
     mut buf: PixelStorage,
     meta: DecodedHeaderMeta,
     stop: Option<&dyn enough::Stop>,
@@ -1643,20 +1741,48 @@ pub(crate) fn finish_decoded_frame(
             hcdr = hcdr.take().or_else(|| d.take_hcdr());
         }};
     }
-    let trailing = match step_stop {
-        Some(s) => final_decoder.process_with_stop(input, s),
-        None => final_decoder.process(input),
-    };
-    match trailing {
-        Ok(ProcessingResult::Complete { result }) => merge_trailing!(result),
-        Ok(ProcessingResult::NeedsMoreInput { fallback, .. }) => merge_trailing!(fallback),
-        Err(error)
-            if error.error().stop_reason().is_some()
-                || error.error().kind() == jxl::api::ErrorClass::LimitExceeded =>
-        {
-            return Err(error.map_error(map_err));
+    if final_decoder.has_more_frames()
+        && let Some((full_data, trailing_options)) = trailing_scan
+    {
+        // A one-shot decode of an animation stops after its first frame, so
+        // the boxes after the codestream are further off. Find them with a
+        // header-only scan of the whole file (no pixel buffers).
+        match scan_trailing_boxes(full_data, trailing_options, step_stop) {
+            Ok((gm, ex, xm, hc)) => {
+                gain_map = gm.or(gain_map.take());
+                exif = ex.or(exif.take());
+                xmp = xm.or(xmp.take());
+                hcdr = hcdr.take().or(hc);
+            }
+            // One-shot decode has already produced its first frame. Preserve
+            // that result when later frames are incomplete or unsupported.
+            // Resource failures, cancellation and internal errors propagate.
+            Err(error) if matches!(error.error(), JxlError::UnexpectedEof(_)) => {}
+            Err(error)
+                if matches!(error.error(), JxlError::Decode(inner)
+                if matches!(
+                    inner.kind(),
+                    jxl::api::ErrorClass::InvalidBitstream
+                        | jxl::api::ErrorClass::Unsupported
+                )) => {}
+            Err(error) => return Err(error),
         }
-        Err(_) => {}
+    } else {
+        let trailing = match step_stop {
+            Some(s) => final_decoder.process_with_stop(input, s),
+            None => final_decoder.process(input),
+        };
+        match trailing {
+            Ok(ProcessingResult::Complete { result }) => merge_trailing!(result),
+            Ok(ProcessingResult::NeedsMoreInput { fallback, .. }) => merge_trailing!(fallback),
+            Err(error)
+                if error.error().stop_reason().is_some()
+                    || error.error().kind() == jxl::api::ErrorClass::LimitExceeded =>
+            {
+                return Err(error.map_error(map_err));
+            }
+            Err(_) => {}
+        }
     }
 
     // Clamp f32 output to [0.0, 1.0] for SDR / BT.709 content.

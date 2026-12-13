@@ -4021,9 +4021,18 @@ pub(crate) mod decoding {
                     stages
                         .begin(finalize_k)
                         .complete_with_classified(is_jxl_stop, |stage| {
+                            let mut trailing_options =
+                                jxl::api::JxlDecoderOptions::default().with_scan_frames_only(true);
+                            {
+                                let base_opts = make_options();
+                                trailing_options.limits = base_opts.limits;
+                                trailing_options.stop = base_opts.stop;
+                                trailing_options.adjust_orientation = base_opts.adjust_orientation;
+                            }
                             let result = finish_decoded_frame(
                                 final_decoder,
                                 &mut input,
+                                Some((&self.data, trailing_options)),
                                 buf,
                                 meta,
                                 None,
