@@ -260,6 +260,80 @@ pub(crate) fn map_err(e: jxl::api::Error) -> JxlError {
     JxlError::Decode(e)
 }
 
+struct SharedCms(alloc::sync::Arc<dyn jxl::api::JxlCms + Sync>);
+
+impl jxl::api::JxlCms for SharedCms {
+    fn initialize_transforms(
+        &self,
+        n: usize,
+        max_pixels_per_transform: usize,
+        input: JxlColorProfile,
+        output: JxlColorProfile,
+        intensity_target: f32,
+    ) -> jxl::api::Result<(
+        usize,
+        Vec<alloc::boxed::Box<dyn jxl::api::JxlCmsTransformer + Send + Sync>>,
+    )> {
+        self.0
+            .initialize_transforms(n, max_pixels_per_transform, input, output, intensity_target)
+    }
+}
+
+/// Color-management backend choice for coalesced decode operations.
+///
+/// Raw uncoalesced layer decoding (`collection/layers.rs`) intentionally leaves
+/// `options.cms = None` per the native decoder's uncoalesced contract.
+#[derive(Clone, Default)]
+pub(crate) enum CmsProvider {
+    /// Use the bundled pure-Rust Little CMS (`Lcms`) backend when the `cms`
+    /// feature is enabled, or no CMS when disabled.
+    #[default]
+    Default,
+    /// Explicitly disable CMS transforms.
+    #[cfg_attr(not(feature = "zencodec"), allow(dead_code))]
+    Disabled,
+    /// Caller-supplied shared CMS backend.
+    #[cfg_attr(not(feature = "zencodec"), allow(dead_code))]
+    Custom(alloc::sync::Arc<dyn jxl::api::JxlCms + Sync>),
+}
+
+impl core::fmt::Debug for CmsProvider {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Default => f.write_str(if cfg!(feature = "cms") {
+                "CmsProvider::Default(Lcms)"
+            } else {
+                "CmsProvider::Default(None)"
+            }),
+            Self::Disabled => f.write_str("CmsProvider::Disabled"),
+            Self::Custom(_) => f.write_str("CmsProvider::Custom(..)"),
+        }
+    }
+}
+
+impl CmsProvider {
+    pub(crate) fn apply(&self, options: &mut JxlDecoderOptions) {
+        options.cms = match self {
+            #[cfg(feature = "cms")]
+            Self::Default => Some(alloc::boxed::Box::new(jxl::api::Lcms::new())),
+            #[cfg(not(feature = "cms"))]
+            Self::Default => None,
+            Self::Disabled => None,
+            Self::Custom(cms) => Some(alloc::boxed::Box::new(SharedCms(alloc::sync::Arc::clone(
+                cms,
+            )))),
+        };
+    }
+
+    pub(crate) fn has_cms(&self) -> bool {
+        match self {
+            Self::Default => cfg!(feature = "cms"),
+            Self::Disabled => false,
+            Self::Custom(_) => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum CodestreamAdmission {
     Still(JxlCodestreamLevel),
@@ -307,10 +381,20 @@ pub(crate) fn still_output_orientation(hint: OrientationHint, intrinsic: u8) -> 
 }
 
 impl HeaderAdmission<'_> {
-    fn configure(
+    #[cfg(all(test, feature = "zencodec"))]
+    pub(crate) fn configure(
         self,
         options: &mut JxlDecoderOptions,
         input_len: usize,
+    ) -> Result<(), At<JxlError>> {
+        self.configure_stream(options, Some(input_len as u64), None)
+    }
+
+    pub(crate) fn configure_stream(
+        self,
+        options: &mut JxlDecoderOptions,
+        known_input_len: Option<u64>,
+        step_stop: Option<&dyn enough::Stop>,
     ) -> Result<(), At<JxlError>> {
         options.limits.max_codestream_level = self.mode.level();
         #[cfg(feature = "zencodec")]
@@ -340,9 +424,9 @@ impl HeaderAdmission<'_> {
                 Some(options.limits.max_icc_size.unwrap_or(max_icc).min(max_icc));
         }
         if let Some(limits) = self.limits {
-            limits
-                .check_input_size(input_len as u64)
-                .map_err(limit_error)?;
+            if let Some(len) = known_input_len {
+                limits.check_input_size(len).map_err(limit_error)?;
+            }
             if let Some(max) = limits.max_pixels {
                 let max = usize::try_from(max).unwrap_or(usize::MAX);
                 options.limits.max_pixels = Some(options.limits.max_pixels.unwrap_or(max).min(max));
@@ -355,10 +439,15 @@ impl HeaderAdmission<'_> {
         options
             .stop
             .check()
-            .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))
+            .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+        if let Some(stop) = step_stop {
+            stop.check()
+                .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+        }
+        Ok(())
     }
 
-    fn check_geometry(self, info: &jxl::api::JxlBasicInfo) -> Result<(), At<JxlError>> {
+    pub(crate) fn check_geometry(self, info: &jxl::api::JxlBasicInfo) -> Result<(), At<JxlError>> {
         // At WithImageInfo the native decoder has parsed headers and ICC. It
         // has yet to read the preview or first frame and allocate image planes.
         let hard = ResourceLimits::none()
@@ -389,18 +478,22 @@ impl HeaderAdmission<'_> {
     }
 }
 
-fn limit_error(error: zencodec::LimitExceeded) -> At<JxlError> {
+pub(crate) fn limit_error(error: zencodec::LimitExceeded) -> At<JxlError> {
     whereat::at!(JxlError::LimitExceeded(error.to_string(), error.kind()))
 }
 
-fn read_native_header(
+fn read_native_header_with_stop(
     input: &mut &[u8],
     options: JxlDecoderOptions,
+    step_stop: Option<&dyn enough::Stop>,
 ) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
-    match JxlDecoder::new(options)
-        .process(input)
-        .map_err(|error| error.map_error(map_err))?
-    {
+    let decoder = JxlDecoder::new(options);
+    let result = match step_stop {
+        Some(stop) => decoder.process_with_stop(input, stop),
+        None => decoder.process(input),
+    }
+    .map_err(|error| error.map_error(map_err))?;
+    match result {
         ProcessingResult::Complete { result } => Ok(result),
         ProcessingResult::NeedsMoreInput { .. } => Err(whereat::at!(JxlError::UnexpectedEof(
             "JXL: insufficient data for header".into(),
@@ -408,21 +501,38 @@ fn read_native_header(
     }
 }
 
+#[cfg(test)]
+fn read_native_header(
+    input: &mut &[u8],
+    options: JxlDecoderOptions,
+) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
+    read_native_header_with_stop(input, options, None)
+}
+
 pub(crate) fn read_header(
     input: &mut &[u8],
     make_options: impl Fn() -> JxlDecoderOptions,
     admission: Option<HeaderAdmission<'_>>,
 ) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
+    read_header_with_stop(input, make_options, admission, None)
+}
+
+pub(crate) fn read_header_with_stop(
+    input: &mut &[u8],
+    make_options: impl Fn() -> JxlDecoderOptions,
+    admission: Option<HeaderAdmission<'_>>,
+    step_stop: Option<&dyn enough::Stop>,
+) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
     let mut options = make_options();
     let Some(rule) = admission else {
-        return read_native_header(input, options);
+        return read_native_header_with_stop(input, options, step_stop);
     };
-    rule.configure(&mut options, input.len())?;
+    rule.configure_stream(&mut options, Some(input.len() as u64), step_stop)?;
     let stop = options.stop.clone();
     let decoder = if rule.mode.level() == JxlCodestreamLevel::Level10 {
         let original = *input;
         let max_frame_headers = options.limits.max_frame_headers;
-        let decoder = read_native_header(input, options)?;
+        let decoder = read_native_header_with_stop(input, options, step_stop)?;
         if decoder.basic_info().animation.is_some() != rule.mode.is_animation() {
             drop(decoder);
             *input = original;
@@ -434,16 +544,20 @@ pub(crate) fn read_header(
                 mode: CodestreamAdmission::Still(JxlCodestreamLevel::Level5),
                 ..rule
             }
-            .configure(&mut strict, input.len())?;
-            read_native_header(input, strict)?
+            .configure_stream(&mut strict, Some(input.len() as u64), step_stop)?;
+            read_native_header_with_stop(input, strict, step_stop)?
         } else {
             decoder
         }
     } else {
-        read_native_header(input, options)?
+        read_native_header_with_stop(input, options, step_stop)?
     };
     stop.check()
         .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+    if let Some(step) = step_stop {
+        step.check()
+            .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+    }
     rule.check_geometry(decoder.basic_info())?;
     Ok(decoder)
 }
@@ -556,7 +670,7 @@ pub(crate) fn is_hdr_or_wide_gamut(cicp: Option<(u8, u8, u8, bool)>) -> bool {
     hdr_transfer || wide_gamut
 }
 
-/// Clamp all f32 values in a byte buffer to [0.0, 1.0].
+/// Clamp all f32 values in a tightly packed byte buffer to [0.0, 1.0].
 pub(crate) fn clamp_f32_buf(buf: &mut [u8]) {
     for chunk in buf.as_chunks_mut::<4>().0.iter_mut() {
         let v = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -565,6 +679,60 @@ pub(crate) fn clamp_f32_buf(buf: &mut [u8]) {
             chunk.copy_from_slice(&clamped.to_ne_bytes());
         }
     }
+}
+
+/// Clamp active f32 samples in a strided output buffer to [0.0, 1.0] without
+/// touching inter-row padding bytes.
+#[cfg_attr(not(feature = "zencodec"), allow(dead_code))]
+pub(crate) fn clamp_f32_strided(
+    buf: &mut [u8],
+    height: usize,
+    bytes_per_row: usize,
+    stride: usize,
+) {
+    if height == 0 || bytes_per_row == 0 {
+        return;
+    }
+    if stride == bytes_per_row {
+        clamp_f32_buf(&mut buf[..height * bytes_per_row]);
+        return;
+    }
+    for y in 0..height {
+        let start = y * stride;
+        clamp_f32_buf(&mut buf[start..start + bytes_per_row]);
+    }
+}
+
+/// Returns true if a caller-owned single-slab strided byte slice satisfies all
+/// alignment, bounds, and stride invariants required by
+/// [`JxlOutputBuffer::new_with_stride`].
+#[cfg_attr(not(feature = "zencodec"), allow(dead_code))]
+pub(crate) fn direct_output_buffer_compatible(
+    slab: &[u8],
+    stride: usize,
+    height: usize,
+    bytes_per_row: usize,
+    sample: SampleType,
+) -> bool {
+    if height == 0 {
+        return true;
+    }
+    if bytes_per_row == 0 || stride < bytes_per_row {
+        return false;
+    }
+    let Some(required_len) = stride
+        .checked_mul(height - 1)
+        .and_then(|v| v.checked_add(bytes_per_row))
+    else {
+        return false;
+    };
+    if required_len > isize::MAX as usize || slab.len() < required_len {
+        return false;
+    }
+    let align = sample.min_alignment();
+    (slab.as_ptr() as usize).is_multiple_of(align)
+        && bytes_per_row.is_multiple_of(align)
+        && (height <= 1 || stride.is_multiple_of(align))
 }
 
 /// Check if a JXL color profile indicates grayscale.
@@ -587,16 +755,17 @@ pub(crate) struct ChosenFormat {
 }
 
 /// Choose the output pixel format based on the image's native properties and
-/// the caller's preference list.
-///
-/// If `preferred` is non-empty, picks the first descriptor we can produce without
-/// lossy conversion. If empty, returns the native format (matching bit depth).
-pub(crate) fn choose_pixel_format(
+/// the caller's preference list, additionally admitting explicit
+/// [`ChannelOrder::CmykInverted`] requests when the source carries native
+/// non-XYB CMYK channels with a Black extra channel and a CMS-capable decoder
+/// can preserve the embedded CMYK ICC profile.
+pub(crate) fn choose_pixel_format_with_cmyk(
     bit_depth: &JxlBitDepth,
     has_alpha: bool,
     is_gray: bool,
     num_extra: usize,
     preferred: &[PixelFormat],
+    can_output_cmyk: bool,
 ) -> ChosenFormat {
     let is_float = matches!(bit_depth, JxlBitDepth::Float { .. });
     let bps = bit_depth.bits_per_sample();
@@ -631,21 +800,25 @@ pub(crate) fn choose_pixel_format(
             if !can_produce_losslessly(native_channel_type, ct) {
                 continue;
             }
+            let order = desc.layout().order();
+            if order == ChannelOrder::CmykInverted {
+                if can_output_cmyk {
+                    return build_chosen(ct, order, has_alpha, num_extra);
+                }
+                continue;
+            }
             // Can we produce this layout from the native data?
-            if !layout_compatible(native_layout, desc.layout().order()) {
+            if !layout_compatible(native_layout, order) {
                 continue;
             }
             // Only allow grayscale output when the source is actually grayscale.
             // XYB-encoded JXL files have 3 color channels internally even if
             // the color profile says "gray", and jxl-rs rejects grayscale output
             // for 3-channel images.
-            if (desc.layout().order() == ChannelOrder::Gray
-                || desc.layout().order() == ChannelOrder::GrayAlpha)
-                && !is_gray
-            {
+            if (order == ChannelOrder::Gray || order == ChannelOrder::GrayAlpha) && !is_gray {
                 continue;
             }
-            return build_chosen(ct, desc.layout().order(), has_alpha, num_extra);
+            return build_chosen(ct, order, has_alpha, num_extra);
         }
     }
 
@@ -724,6 +897,7 @@ fn build_chosen(
         ChannelOrder::Rgb => JxlColorType::Rgb,
         ChannelOrder::Rgba => JxlColorType::Rgba,
         ChannelOrder::Bgra => JxlColorType::Bgra,
+        ChannelOrder::CmykInverted => JxlColorType::Cmyk,
         _ => JxlColorType::Rgba, // fallback for unknown layouts
     };
 
@@ -794,6 +968,309 @@ pub(crate) fn convert_extra_channels(
         .collect()
 }
 
+/// Parsed header facts and selected output format shared across one-shot,
+/// push-sink, and native incremental decodes.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedHeaderMeta {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) coded_width: u32,
+    pub(crate) coded_height: u32,
+    pub(crate) has_alpha: bool,
+    pub(crate) has_animation: bool,
+    pub(crate) bit_depth_u8: u8,
+    pub(crate) orientation: u8,
+    pub(crate) intrinsic_orientation: u8,
+    pub(crate) icc_profile: Option<Vec<u8>>,
+    pub(crate) cicp: Option<(u8, u8, u8, bool)>,
+    pub(crate) is_gray: bool,
+    pub(crate) extra_channels: Vec<JxlExtraChannelInfo>,
+    pub(crate) preview_size: Option<(u32, u32)>,
+    pub(crate) xyb_encoded: bool,
+    pub(crate) intensity_target: f32,
+    pub(crate) min_nits: f32,
+    pub(crate) relative_to_max_display: bool,
+    pub(crate) linear_below: f32,
+    pub(crate) intrinsic_size: Option<(u32, u32)>,
+    pub(crate) chosen: ChosenFormat,
+    pub(crate) bytes_per_row: usize,
+    pub(crate) buf_size: usize,
+    pub(crate) spec: PixelFormat,
+    pub(crate) origin: ColorOrigin,
+}
+
+impl DecodedHeaderMeta {
+    /// Whether f32 output should be clamped to `[0.0, 1.0]` for SDR BT.709 content.
+    pub(crate) fn should_clamp_f32(&self, hdr: &HdrMetadata) -> bool {
+        self.chosen.channel_type == SampleType::F32
+            && hdr.content_light_level.is_none()
+            && hdr.mastering.is_none()
+            && self.cicp.is_some()
+            && !is_hdr_or_wide_gamut(self.cicp)
+    }
+
+    /// Build a [`JxlInfo`] from the parsed header facts and resolved container metadata.
+    #[cfg(feature = "zencodec")]
+    pub(crate) fn to_jxl_info(
+        &self,
+        hdr: HdrMetadata,
+        exif: Option<Vec<u8>>,
+        xmp: Option<Vec<u8>>,
+    ) -> JxlInfo {
+        JxlInfo {
+            width: self.width,
+            height: self.height,
+            coded_width: self.coded_width,
+            coded_height: self.coded_height,
+            has_alpha: self.has_alpha,
+            has_animation: self.has_animation,
+            bit_depth: Some(self.bit_depth_u8),
+            icc_profile: self.icc_profile.clone(),
+            orientation: self.orientation,
+            intrinsic_orientation: self.intrinsic_orientation,
+            cicp: self.cicp,
+            is_gray: self.is_gray,
+            exif,
+            xmp,
+            extra_channels: self.extra_channels.clone(),
+            preview_size: self.preview_size,
+            xyb_encoded: self.xyb_encoded,
+            intensity_target: self.intensity_target,
+            hdr,
+            min_nits: self.min_nits,
+            relative_to_max_display: self.relative_to_max_display,
+            linear_below: self.linear_below,
+            intrinsic_size: self.intrinsic_size,
+        }
+    }
+
+    /// Consume into a [`JxlInfo`] without cloning owned metadata vectors.
+    pub(crate) fn into_jxl_info(
+        self,
+        hdr: HdrMetadata,
+        exif: Option<Vec<u8>>,
+        xmp: Option<Vec<u8>>,
+    ) -> JxlInfo {
+        JxlInfo {
+            width: self.width,
+            height: self.height,
+            coded_width: self.coded_width,
+            coded_height: self.coded_height,
+            has_alpha: self.has_alpha,
+            has_animation: self.has_animation,
+            bit_depth: Some(self.bit_depth_u8),
+            icc_profile: self.icc_profile,
+            orientation: self.orientation,
+            intrinsic_orientation: self.intrinsic_orientation,
+            cicp: self.cicp,
+            is_gray: self.is_gray,
+            exif,
+            xmp,
+            extra_channels: self.extra_channels,
+            preview_size: self.preview_size,
+            xyb_encoded: self.xyb_encoded,
+            intensity_target: self.intensity_target,
+            hdr,
+            min_nits: self.min_nits,
+            relative_to_max_display: self.relative_to_max_display,
+            linear_below: self.linear_below,
+            intrinsic_size: self.intrinsic_size,
+        }
+    }
+}
+
+fn can_output_native_cmyk(
+    info: &jxl::api::JxlBasicInfo,
+    embedded: &JxlColorProfile,
+    has_cms: bool,
+) -> bool {
+    has_cms
+        && info.uses_original_profile
+        && embedded.is_cmyk()
+        && info
+            .extra_channels
+            .iter()
+            .any(|ec| matches!(ec.ec_type, ExtraChannel::Black))
+}
+
+fn build_header_meta(
+    info: &jxl::api::JxlBasicInfo,
+    embedded: &JxlColorProfile,
+    output_profile: &JxlColorProfile,
+    chosen: ChosenFormat,
+    limits: Option<&JxlLimits>,
+    compute_buffer_layout: bool,
+) -> Result<DecodedHeaderMeta, At<JxlError>> {
+    let (width, height) = info.size;
+    let (coded_width, coded_height) = info.coded_size;
+    let has_alpha = info
+        .extra_channels
+        .iter()
+        .any(|ec| matches!(ec.ec_type, ExtraChannel::Alpha));
+    let has_animation = info.animation.is_some();
+    let bit_depth_u8 = info.bit_depth.bits_per_sample() as u8;
+    let orientation = info.orientation as u8;
+    let intrinsic_orientation = info.intrinsic_orientation as u8;
+    let is_gray = profile_is_grayscale(embedded);
+    let (icc_profile, cicp) = extract_color_info(embedded);
+    let xyb_encoded = !info.uses_original_profile;
+    let extra_channels = convert_extra_channels(&info.extra_channels);
+    let preview_size = info.preview_size.map(|(w, h)| (w as u32, h as u32));
+    let intrinsic_size = info.intrinsic_size.map(|(w, h)| (w as u32, h as u32));
+    let intensity_target = info.tone_mapping.intensity_target;
+    let min_nits = info.tone_mapping.min_nits;
+    let relative_to_max_display = info.tone_mapping.relative_to_max_display;
+    let linear_below = info.tone_mapping.linear_below;
+
+    let channels = chosen.color_type.samples_per_pixel();
+    let bytes_per_sample = match chosen.channel_type {
+        SampleType::U8 => 1,
+        SampleType::U16 => 2,
+        SampleType::F32 => 4,
+        _ => 1,
+    };
+
+    let width_u32 = dim_to_u32(width, "width").map_err(|e| whereat::at!(e))?;
+    let height_u32 = dim_to_u32(height, "height").map_err(|e| whereat::at!(e))?;
+    let coded_width_u32 = dim_to_u32(coded_width, "coded width").map_err(|e| whereat::at!(e))?;
+    let coded_height_u32 = dim_to_u32(coded_height, "coded height").map_err(|e| whereat::at!(e))?;
+
+    if let Some(lim) = limits {
+        let bpp = (channels * bytes_per_sample) as u32;
+        lim.validate(width_u32, height_u32, bpp)
+            .map_err(|e| whereat::at!(e))?;
+    }
+    let (bytes_per_row, buf_size) = if compute_buffer_layout {
+        checked_buf_size(width, height, channels, bytes_per_sample).map_err(|e| whereat::at!(e))?
+    } else {
+        (0, 0)
+    };
+
+    let alpha = output_alpha(info);
+    let origin = color_origin(embedded, cicp);
+    let spec = chosen.image_spec(output_profile, alpha);
+
+    Ok(DecodedHeaderMeta {
+        width: width_u32,
+        height: height_u32,
+        coded_width: coded_width_u32,
+        coded_height: coded_height_u32,
+        has_alpha,
+        has_animation,
+        bit_depth_u8,
+        orientation,
+        intrinsic_orientation,
+        icc_profile,
+        cicp,
+        is_gray,
+        extra_channels,
+        preview_size,
+        xyb_encoded,
+        intensity_target,
+        min_nits,
+        relative_to_max_display,
+        linear_below,
+        intrinsic_size,
+        chosen,
+        bytes_per_row,
+        buf_size,
+        spec,
+        origin,
+    })
+}
+
+/// Configure output pixel format and color profile on a typed decoder in
+/// `WithImageInfo`, returning validated header facts.
+pub(crate) fn configure_decoder_header(
+    decoder: &mut JxlDecoder<WithImageInfo>,
+    preferred: &[PixelFormat],
+    limits: Option<&JxlLimits>,
+    has_cms: bool,
+    compute_buffer_layout: bool,
+) -> Result<DecodedHeaderMeta, At<JxlError>> {
+    let info = decoder.basic_info().clone();
+    let embedded = decoder.embedded_color_profile().clone();
+    let has_alpha = info
+        .extra_channels
+        .iter()
+        .any(|ec| matches!(ec.ec_type, ExtraChannel::Alpha));
+    let is_gray = profile_is_grayscale(&embedded);
+    let chosen = choose_pixel_format_with_cmyk(
+        &info.bit_depth,
+        has_alpha,
+        is_gray,
+        info.extra_channels.len(),
+        preferred,
+        can_output_native_cmyk(&info, &embedded, has_cms),
+    );
+    decoder.set_pixel_format(chosen.pixel_format.clone());
+    if chosen.color_type == JxlColorType::Cmyk {
+        decoder
+            .set_output_color_profile(embedded.clone())
+            .map_err(|e| e.map_error(map_err))?;
+    }
+    let output_profile = decoder.output_color_profile().clone();
+    build_header_meta(
+        &info,
+        &embedded,
+        &output_profile,
+        chosen,
+        limits,
+        compute_buffer_layout,
+    )
+}
+
+/// Configure output pixel format and color profile on a low-level
+/// [`jxl::api::JxlDecoderInner`] once its image info is ready.
+#[cfg_attr(not(feature = "zencodec"), allow(dead_code))]
+pub(crate) fn configure_inner_header(
+    decoder: &mut jxl::api::JxlDecoderInner,
+    preferred: &[PixelFormat],
+    limits: Option<&JxlLimits>,
+    has_cms: bool,
+) -> Result<DecodedHeaderMeta, At<JxlError>> {
+    let info = decoder
+        .basic_info()
+        .ok_or_else(|| whereat::at!(JxlError::InvalidState("missing JXL image info".into())))?
+        .clone();
+    let embedded = decoder
+        .embedded_color_profile()
+        .ok_or_else(|| {
+            whereat::at!(JxlError::InvalidState(
+                "missing JXL embedded color profile".into()
+            ))
+        })?
+        .clone();
+    let has_alpha = info
+        .extra_channels
+        .iter()
+        .any(|ec| matches!(ec.ec_type, ExtraChannel::Alpha));
+    let is_gray = profile_is_grayscale(&embedded);
+    let chosen = choose_pixel_format_with_cmyk(
+        &info.bit_depth,
+        has_alpha,
+        is_gray,
+        info.extra_channels.len(),
+        preferred,
+        can_output_native_cmyk(&info, &embedded, has_cms),
+    );
+    decoder.set_pixel_format(chosen.pixel_format.clone());
+    if chosen.color_type == JxlColorType::Cmyk {
+        decoder
+            .set_output_color_profile(embedded.clone())
+            .map_err(|e| e.map_error(map_err))?;
+    }
+    let output_profile = decoder
+        .output_color_profile()
+        .ok_or_else(|| {
+            whereat::at!(JxlError::InvalidState(
+                "missing JXL output color profile".into()
+            ))
+        })?
+        .clone();
+    build_header_meta(&info, &embedded, &output_profile, chosen, limits, true)
+}
+
 /// Probe JXL metadata without decoding pixels.
 ///
 /// Uses restrictive decoder limits to bound CPU/memory cost on untrusted input.
@@ -842,9 +1319,26 @@ pub(crate) fn probe_output(
     admission: Option<HeaderAdmission<'_>>,
     stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
 ) -> Result<(JxlInfo, PixelFormat), At<JxlError>> {
+    probe_output_with_cms(
+        data,
+        adjust_orientation,
+        admission,
+        stop,
+        &CmsProvider::Default,
+    )
+}
+
+pub(crate) fn probe_output_with_cms(
+    data: &[u8],
+    adjust_orientation: bool,
+    admission: Option<HeaderAdmission<'_>>,
+    stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
+    cms: &CmsProvider,
+) -> Result<(JxlInfo, PixelFormat), At<JxlError>> {
     let make_options = || {
         let mut options = JxlDecoderOptions::default();
         options.adjust_orientation = adjust_orientation;
+        cms.apply(&mut options);
         // Only header parsing is needed. Bound header and ICC allocations.
         options.limits.max_icc_size = Some(1 << 20);
         options.limits.max_memory_bytes = Some(64 << 20);
@@ -858,73 +1352,10 @@ pub(crate) fn probe_output(
     };
     let mut input = data;
     let mut decoder = read_header(&mut input, make_options, admission)?;
-
-    let info = decoder.basic_info();
-    // `size` is the emitted geometry (display dims when adjusting, coded dims
-    // when not); `coded_size` is always the stored geometry. `orientation` is
-    // the residual (Identity when adjusting); `intrinsic_orientation` is always
-    // the stored EXIF orientation.
-    let (width, height) = info.size;
-    let (coded_width, coded_height) = info.coded_size;
-    let has_alpha = info
-        .extra_channels
-        .iter()
-        .any(|ec| matches!(ec.ec_type, ExtraChannel::Alpha));
-    let has_animation = info.animation.is_some();
-    let bit_depth = info.bit_depth.bits_per_sample() as u8;
-    let orientation = info.orientation as u8;
-    let intrinsic_orientation = info.intrinsic_orientation as u8;
-
-    let (icc_profile, cicp) = extract_color_info(decoder.embedded_color_profile());
-    let is_gray = profile_is_grayscale(decoder.embedded_color_profile());
-
-    let xyb_encoded = !info.uses_original_profile;
-
-    let extra_channels = convert_extra_channels(&info.extra_channels);
-    let preview_size = info.preview_size.map(|(w, h)| (w as u32, h as u32));
-    let intrinsic_size = info.intrinsic_size.map(|(w, h)| (w as u32, h as u32));
-    let tm = info.tone_mapping.clone();
-    let alpha = output_alpha(info);
-    let chosen = choose_pixel_format(
-        &info.bit_depth,
-        has_alpha,
-        is_gray,
-        info.extra_channels.len(),
-        &[],
-    );
-    decoder.set_pixel_format(chosen.pixel_format.clone());
-    let spec = chosen.image_spec(decoder.output_color_profile(), alpha);
-
-    Ok((
-        JxlInfo {
-            width: dim_to_u32(width, "width").map_err(|e| whereat::at!(e))?,
-            height: dim_to_u32(height, "height").map_err(|e| whereat::at!(e))?,
-            coded_width: dim_to_u32(coded_width, "coded width").map_err(|e| whereat::at!(e))?,
-            coded_height: dim_to_u32(coded_height, "coded height").map_err(|e| whereat::at!(e))?,
-            has_alpha,
-            has_animation,
-            bit_depth: Some(bit_depth),
-            icc_profile,
-            orientation,
-            intrinsic_orientation,
-            cicp,
-            is_gray,
-            // Probing only parses headers; EXIF/XMP are in trailing container
-            // boxes and require full decode to access.
-            exif: None,
-            xmp: None,
-            extra_channels,
-            preview_size,
-            xyb_encoded,
-            intensity_target: tm.intensity_target,
-            hdr: hdr_metadata(data, tm.intensity_target),
-            min_nits: tm.min_nits,
-            relative_to_max_display: tm.relative_to_max_display,
-            linear_below: tm.linear_below,
-            intrinsic_size,
-        },
-        spec,
-    ))
+    let meta = configure_decoder_header(&mut decoder, &[], None, cms.has_cms(), false)?;
+    let spec = meta.spec.clone();
+    let hdr = hdr_metadata(data, meta.intensity_target);
+    Ok((meta.into_jxl_info(hdr, None, None), spec))
 }
 
 /// Decode JXL to pixels.
@@ -1053,10 +1484,40 @@ pub(crate) fn decode_with_still_admission(
     alloc_pref: zencodec::resources::AllocPreference,
     admission: Option<HeaderAdmission<'_>>,
 ) -> Result<JxlDecodeOutput, At<JxlError>> {
+    decode_with_still_admission_and_cms(
+        data,
+        limits,
+        preferred,
+        parallel,
+        stop,
+        None,
+        adjust_orientation,
+        reject_progressive,
+        alloc_pref,
+        admission,
+        &CmsProvider::Default,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_with_still_admission_and_cms(
+    data: &[u8],
+    limits: Option<&JxlLimits>,
+    preferred: &[PixelFormat],
+    parallel: Option<bool>,
+    stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
+    step_stop: Option<&dyn enough::Stop>,
+    adjust_orientation: bool,
+    reject_progressive: bool,
+    alloc_pref: zencodec::resources::AllocPreference,
+    admission: Option<HeaderAdmission<'_>>,
+    cms: &CmsProvider,
+) -> Result<JxlDecodeOutput, At<JxlError>> {
     let make_options = || {
         let mut options = JxlDecoderOptions::default();
         options.adjust_orientation = adjust_orientation;
         options.reject_progressive = reject_progressive;
+        cms.apply(&mut options);
         if let Some(p) = parallel {
             options.parallel = p;
         }
@@ -1078,71 +1539,15 @@ pub(crate) fn decode_with_still_admission(
     };
     // Phase 1: parse header
     let mut input = data;
-    let mut decoder = read_header(&mut input, make_options, admission)?;
-
-    let info = decoder.basic_info();
-    // `size` is the emitted geometry — display dims when `adjust_orientation`
-    // is set, coded dims otherwise — and is the buffer to allocate. `coded_size`
-    // is always the stored geometry. `orientation` is the residual of the
-    // emitted pixels (Identity when adjusting); `intrinsic_orientation` is
-    // always the stored EXIF orientation.
-    let (width, height) = info.size;
-    let (coded_width, coded_height) = info.coded_size;
-    let has_alpha = info
-        .extra_channels
-        .iter()
-        .any(|ec| matches!(ec.ec_type, ExtraChannel::Alpha));
-    let has_animation = info.animation.is_some();
-    let jxl_bit_depth = &info.bit_depth;
-    let bit_depth_u8 = jxl_bit_depth.bits_per_sample() as u8;
-    let orientation = info.orientation as u8;
-    let intrinsic_orientation = info.intrinsic_orientation as u8;
-    let is_gray = profile_is_grayscale(decoder.embedded_color_profile());
-
-    let (icc_profile, cicp) = extract_color_info(decoder.embedded_color_profile());
-
-    let num_extra = info.extra_channels.len();
-    let xyb_encoded = !info.uses_original_profile;
-    let extra_channels = convert_extra_channels(&info.extra_channels);
-    let preview_size = info.preview_size.map(|(w, h)| (w as u32, h as u32));
-    let intrinsic_size = info.intrinsic_size.map(|(w, h)| (w as u32, h as u32));
-    let intensity_target = info.tone_mapping.intensity_target;
-    let min_nits = info.tone_mapping.min_nits;
-    let relative_to_max_display = info.tone_mapping.relative_to_max_display;
-    let linear_below = info.tone_mapping.linear_below;
-
-    // Choose output format based on native properties and caller preferences
-    let chosen = choose_pixel_format(jxl_bit_depth, has_alpha, is_gray, num_extra, preferred);
-    let channels = chosen.color_type.samples_per_pixel();
-    let bytes_per_sample = match chosen.channel_type {
-        SampleType::U8 => 1,
-        SampleType::U16 => 2,
-        SampleType::F32 => 4,
-        _ => 1,
-    };
-
-    let width_u32 = dim_to_u32(width, "width").map_err(|e| whereat::at!(e))?;
-    let height_u32 = dim_to_u32(height, "height").map_err(|e| whereat::at!(e))?;
-    let coded_width_u32 = dim_to_u32(coded_width, "coded width").map_err(|e| whereat::at!(e))?;
-    let coded_height_u32 = dim_to_u32(coded_height, "coded height").map_err(|e| whereat::at!(e))?;
-
-    if let Some(lim) = limits {
-        let bpp = (channels * bytes_per_sample) as u32;
-        lim.validate(width_u32, height_u32, bpp)
-            .map_err(|e| whereat::at!(e))?;
-    }
-    let (bytes_per_row, buf_size) =
-        checked_buf_size(width, height, channels, bytes_per_sample).map_err(|e| whereat::at!(e))?;
-
-    let alpha = output_alpha(info);
-    let origin = color_origin(decoder.embedded_color_profile(), cicp);
-    decoder.set_pixel_format(chosen.pixel_format.clone());
-    let spec = chosen.image_spec(decoder.output_color_profile(), alpha);
+    let mut decoder = read_header_with_stop(&mut input, make_options, admission, step_stop)?;
+    let meta = configure_decoder_header(&mut decoder, preferred, limits, cms.has_cms(), true)?;
 
     // Phase 2: frame info
-    let result = decoder
-        .process(&mut input)
-        .map_err(|e| e.map_error(map_err))?;
+    let result = match step_stop {
+        Some(s) => decoder.process_with_stop(&mut input, s),
+        None => decoder.process(&mut input),
+    }
+    .map_err(|e| e.map_error(map_err))?;
     let decoder = match result {
         ProcessingResult::Complete { result } => result,
         ProcessingResult::NeedsMoreInput { .. } => {
@@ -1156,12 +1561,14 @@ pub(crate) fn decode_with_still_admission(
     // The output buffer is sized straight from the (untrusted) header
     // dimensions, so it honors `alloc_pref` with a *fallible* site default —
     // see the function docs.
-    let mut buf = alloc_pixel_storage(chosen.channel_type, alloc_pref, buf_size)?;
+    let mut buf = alloc_pixel_storage(meta.chosen.channel_type, alloc_pref, meta.buf_size)?;
 
-    let output = JxlOutputBuffer::new(buf.as_bytes_mut(), height, bytes_per_row);
-    let result = decoder
-        .process(&mut input, &mut [output])
-        .map_err(|e| e.map_error(map_err))?;
+    let output = JxlOutputBuffer::new(buf.as_bytes_mut(), meta.height as usize, meta.bytes_per_row);
+    let result = match step_stop {
+        Some(s) => decoder.process_with_stop(&mut input, &mut [output], s),
+        None => decoder.process(&mut input, &mut [output]),
+    }
+    .map_err(|e| e.map_error(map_err))?;
     let mut final_decoder = match result {
         ProcessingResult::Complete { result } => result,
         ProcessingResult::NeedsMoreInput { .. } => {
@@ -1171,25 +1578,38 @@ pub(crate) fn decode_with_still_admission(
         }
     };
 
-    // Container boxes after the last codestream box (`Exif`, `xml `, `jhgm`)
+    // Container boxes after the last codestream box (`Exif`, `xml `, `jhgm`, `hCdR`)
     // are parsed only when the box parser is polled again, which the pixel
     // pass does just sometimes (zenjxl#22). Take what is already parsed, then
     // poll once more so the rest of the input is parsed. A trailing box that
-    // fails to parse ends the walk without failing an image that decoded.
+    // fails to parse ends the walk without failing an image that decoded,
+    // while still propagating stop and configured limit errors.
     let mut gain_map = final_decoder.take_gain_map();
     let mut exif = final_decoder.take_exif();
     let mut xmp = final_decoder.take_xmp();
+    let mut hcdr = final_decoder.take_hcdr();
     macro_rules! merge_trailing {
         ($d:expr) => {{
             let mut d = $d;
             gain_map = d.take_gain_map().or(gain_map.take());
             exif = d.take_exif().or(exif.take());
             xmp = d.take_xmp().or(xmp.take());
+            hcdr = hcdr.take().or_else(|| d.take_hcdr());
         }};
     }
-    match final_decoder.process(&mut input) {
+    let trailing = match step_stop {
+        Some(s) => final_decoder.process_with_stop(&mut input, s),
+        None => final_decoder.process(&mut input),
+    };
+    match trailing {
         Ok(ProcessingResult::Complete { result }) => merge_trailing!(result),
         Ok(ProcessingResult::NeedsMoreInput { fallback, .. }) => merge_trailing!(fallback),
+        Err(error)
+            if error.error().stop_reason().is_some()
+                || error.error().kind() == jxl::api::ErrorClass::LimitExceeded =>
+        {
+            return Err(error.map_error(map_err));
+        }
         Err(_) => {}
     }
 
@@ -1197,53 +1617,34 @@ pub(crate) fn decode_with_still_admission(
     // Lossy JXL can produce values slightly outside range as compression artifacts.
     // HDR (PQ/HLG) and wide gamut (BT.2020/P3) content is left unclamped.
     // When CICP is absent (ICC-only images), we don't know the gamut — don't clamp.
-    let hdr = hdr_metadata(data, intensity_target);
-    if chosen.channel_type == SampleType::F32
-        && hdr.content_light_level.is_none()
-        && hdr.mastering.is_none()
-        && cicp.is_some()
-        && !is_hdr_or_wide_gamut(cicp)
-    {
+    let hdr = hdr_metadata_from_raw(hcdr.as_deref(), meta.intensity_target);
+    if meta.should_clamp_f32(&hdr) {
         clamp_f32_buf(buf.as_bytes_mut());
     }
 
-    let mut pixels = adopt_pixels(buf, width_u32, height_u32, bytes_per_row, spec)?
-        .with_origin(origin)
-        .with_hdr(hdr.clone());
+    let mut pixels = adopt_pixels(
+        buf,
+        meta.width,
+        meta.height,
+        meta.bytes_per_row,
+        meta.spec.clone(),
+    )?
+    .with_origin(meta.origin.clone())
+    .with_hdr(hdr.clone());
     measure_integer_depth(&mut pixels);
 
     if let Some(stop) = stop {
         stop.check()
             .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
     }
+    if let Some(step) = step_stop {
+        step.check()
+            .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+    }
 
     Ok(JxlDecodeOutput {
         pixels,
-        info: JxlInfo {
-            width: width_u32,
-            height: height_u32,
-            coded_width: coded_width_u32,
-            coded_height: coded_height_u32,
-            has_alpha,
-            has_animation,
-            bit_depth: Some(bit_depth_u8),
-            icc_profile,
-            orientation,
-            intrinsic_orientation,
-            cicp,
-            is_gray,
-            exif,
-            xmp,
-            extra_channels,
-            preview_size,
-            xyb_encoded,
-            intensity_target,
-            hdr,
-            min_nits,
-            relative_to_max_display,
-            linear_below,
-            intrinsic_size,
-        },
+        info: meta.into_jxl_info(hdr, exif, xmp),
         gain_map,
     })
 }
@@ -1379,8 +1780,8 @@ pub(crate) fn color_origin(
     }
 }
 
-pub(crate) fn hdr_metadata(data: &[u8], intensity_target: f32) -> HdrMetadata {
-    crate::hdr::from_container(data).unwrap_or_else(|| {
+pub(crate) fn hdr_metadata_from_raw(raw_hcdr: Option<&[u8]>, intensity_target: f32) -> HdrMetadata {
+    raw_hcdr.and_then(crate::hdr::decode).unwrap_or_else(|| {
         HdrMetadata::new(
             (intensity_target > 255.0).then(|| {
                 zenpixels::ContentLightLevel::new(intensity_target.min(u16::MAX as f32) as u16, 0)
@@ -1388,6 +1789,11 @@ pub(crate) fn hdr_metadata(data: &[u8], intensity_target: f32) -> HdrMetadata {
             None,
         )
     })
+}
+
+pub(crate) fn hdr_metadata(data: &[u8], intensity_target: f32) -> HdrMetadata {
+    crate::hdr::from_container(data)
+        .unwrap_or_else(|| hdr_metadata_from_raw(None, intensity_target))
 }
 
 pub(crate) fn alloc_pixel_storage(
@@ -1418,7 +1824,7 @@ pub(crate) fn adopt_pixels(
         .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))
 }
 
-fn measure_integer_depth(pixels: &mut PixelBuf) {
+pub(crate) fn measure_integer_depth(pixels: &mut PixelBuf) {
     let depth = zenpixels::sample::ExactDepth::measure(&pixels.as_view()).ok();
     pixels.assume_claims(zenpixels::SampleClaims::NONE.with_depth(depth));
 }

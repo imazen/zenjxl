@@ -14,9 +14,6 @@ Thin Rust wrapper around `jxl-encoder` (pure-Rust JPEG XL encoder) and `zenjxl-d
 - The integration graph pins the paired pixel, codec, HDR and JPEG sources.
   External roots need the same patches until publication. Use
   `just contract-identity` to check the resolved shared types.
-- The decode row-sink fallback reports identity in `orientation_applied`
-  even after a still-image orientation bake. The animation adapter currently
-  applies codestream orientation regardless of its job's orientation hint.
 - Alternate-gamut `jhgm` bundles need their alternate color declaration
   resolved before gain application. The legacy HDR adapter computes in
   the base gamut.

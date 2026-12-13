@@ -47,7 +47,7 @@ pub(crate) fn encode(hdr: HdrMetadata) -> Option<([u8; 28], usize)> {
 }
 
 #[cfg(feature = "decode")]
-fn decode(payload: &[u8]) -> Option<HdrMetadata> {
+pub(crate) fn decode(payload: &[u8]) -> Option<HdrMetadata> {
     let (mastering, cll) = match payload.len() {
         4 => (None, payload),
         24 | 28 => {

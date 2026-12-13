@@ -54,6 +54,8 @@ mod decode;
 mod error;
 #[cfg(any(feature = "decode", all(feature = "encode", feature = "zencodec")))]
 mod hdr;
+#[cfg(all(feature = "zencodec", feature = "decode"))]
+mod incremental;
 #[cfg(feature = "inventory")]
 mod inventory;
 #[cfg(feature = "jpeg-lossy")]
@@ -99,8 +101,13 @@ pub use decode::{
     JxlDecodeOutput, JxlExtraChannelInfo, JxlExtraChannelType, JxlInfo, JxlLimits, decode,
     decode_with_options, decode_with_parallel, probe, probe_still_with_level,
 };
+#[cfg(all(feature = "decode", feature = "cms"))]
+pub use jxl::api::Lcms;
 #[cfg(feature = "decode")]
-pub use jxl::api::GainMapBundle;
+pub use jxl::api::{GainMapBundle, JxlCms, JxlCmsTransformer, JxlColorProfile};
+/// Result type returned by [`JxlCms`] and [`JxlCmsTransformer`] implementations.
+#[cfg(feature = "decode")]
+pub type JxlCmsResult<T> = jxl::api::Result<T>;
 
 #[cfg(feature = "encode")]
 pub use jxl_encoder::convenience::{
@@ -122,6 +129,8 @@ pub use codec::{DistanceSource, JxlEncodePlan, LosslessPlan, LossyPlan};
 
 #[cfg(all(feature = "zencodec", feature = "decode"))]
 pub use codec::{JxlAnimationFrameDecoder, JxlDecodeJob, JxlDecoder, JxlDecoderConfig};
+#[cfg(all(feature = "zencodec", feature = "decode"))]
+pub use incremental::JxlIncrementalDecoder;
 
 /// Conformance level chosen by a caller for primary still decoding.
 #[cfg(feature = "decode")]

@@ -163,7 +163,7 @@ impl CategorizedError for JxlError {
                     ErrorCategory::Resource(ResourceError::OutOfMemory)
                 }
                 jxl::api::ErrorClass::Cancelled => {
-                    ErrorCategory::Stopped(enough::StopReason::Cancelled)
+                    ErrorCategory::Stopped(e.stop_reason().unwrap_or(enough::StopReason::Cancelled))
                 }
                 jxl::api::ErrorClass::Io => ErrorCategory::Io(CodecIoKind::opaque()),
                 // "wrong output buffer size/count, grayscale mismatch, or an

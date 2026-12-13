@@ -2144,7 +2144,7 @@ mod encoding {
 // ── Decoding ────────────────────────────────────────────────────────────────
 
 #[cfg(feature = "decode")]
-mod decoding {
+pub(crate) mod decoding {
     use super::*;
     use alloc::borrow::Cow;
     use alloc::boxed::Box;
@@ -2154,29 +2154,64 @@ mod decoding {
 
     use alloc::string::ToString;
 
-    use jxl::api::{
-        ExtraChannel, JxlCodestreamLevel, JxlDecoderOptions, JxlOutputBuffer, ProcessingResult,
-    };
+    use jxl::api::{JxlCodestreamLevel, JxlDecoderOptions, JxlOutputBuffer, ProcessingResult};
     use zencodec::decode::{
-        AnimationFrame, DecodeCapabilities, DecodeOutput, DecodePolicy, OutputInfo,
-        OwnedAnimationFrame, SinkError, Unsupported,
+        AnimationFrame, BatchMeta, DecodeCapabilities, DecodeDetails, DecodeOutput, DecodePolicy,
+        OutputInfo, OwnedAnimationFrame, RowMetadata, SinkError, StripDimensions, Unsupported,
     };
-    use zencodec::errors::{CategorizedError, InvalidKind, RequestError};
+    use zencodec::errors::CategorizedError;
     use zencodec::{ImageInfo, Orientation, OrientationHint, ResourceLimits, UnsupportedOperation};
     use zenpixels::{ByteStorageMut, Cicp, PixelBuf};
 
     use enough::Stop;
 
     use crate::decode::{
-        CodestreamAdmission, HeaderAdmission, JxlInfo, JxlLimits, adopt_pixels,
-        alloc_pixel_storage, choose_pixel_format, color_origin, decode_with_options_oriented,
-        decode_with_still_admission, extract_color_info, hdr_metadata, is_hdr_or_wide_gamut,
-        map_err, output_alpha, probe, probe_output, read_header, still_output_orientation,
+        CmsProvider, CodestreamAdmission, HeaderAdmission, JxlInfo, JxlLimits, adopt_pixels,
+        alloc_pixel_storage, clamp_f32_buf, clamp_f32_strided, configure_decoder_header,
+        decode_with_still_admission_and_cms, direct_output_buffer_compatible, hdr_metadata,
+        map_err, probe, probe_output_with_cms, read_header_with_stop, still_output_orientation,
     };
 
     /// Determine the decoder `parallel` flag from limits.
-    fn policy_to_parallel(limits: &Option<ResourceLimits>) -> Option<bool> {
+    pub(crate) fn policy_to_parallel(limits: &Option<ResourceLimits>) -> Option<bool> {
         limits.as_ref().map(|l| l.threading().is_parallel())
+    }
+
+    /// Populate `ImageInfo::gain_map` from a parsed `jhgm` bundle when present,
+    /// or `GainMapPresence::Absent` when trailer parsing finished without one.
+    pub(crate) fn apply_gain_map_presence(
+        info: ImageInfo,
+        bundle: Option<&jxl::api::GainMapBundle>,
+        container_finished: bool,
+    ) -> ImageInfo {
+        use zencodec::gainmap::GainMapPresence;
+        if let Some(gm) = bundle {
+            let gm_info = bundle_to_gain_map_info(gm);
+            info.with_gain_map(GainMapPresence::Available(Box::new(gm_info)))
+        } else if container_finished {
+            info.with_gain_map(GainMapPresence::Absent)
+        } else {
+            info
+        }
+    }
+
+    fn bundle_to_gain_map_info(bundle: &jxl::api::GainMapBundle) -> zencodec::gainmap::GainMapInfo {
+        use zencodec::gainmap::GainMapInfo;
+        let params = zenmeta::gainmap::parse_iso21496_metadata(
+            &bundle.metadata,
+            zenmeta::gainmap::Iso21496Format::JxlJhgm,
+        )
+        .unwrap_or_else(|_| {
+            zencodec::gainmap::GainMapMetadata::sdr_to_hdr_stops(1.0)
+                .expect("1-stop SDR-to-HDR fallback is valid")
+        });
+        let (width, height, channels) = if let Ok(gm_info) = probe(&bundle.gain_map_codestream) {
+            let ch = if gm_info.is_gray { 1u8 } else { 3u8 };
+            (gm_info.width, gm_info.height, ch)
+        } else {
+            (0, 0, 1)
+        };
+        GainMapInfo::new(params, width, height, channels)
     }
 
     /// Convert a jxl-rs [`GainMapBundle`] into a zencodec [`GainMapSource`].
@@ -2188,33 +2223,76 @@ mod decoding {
     fn bundle_to_gain_map_source(
         bundle: jxl::api::GainMapBundle,
     ) -> zencodec::gainmap::GainMapSource {
-        use zencodec::gainmap::{GainMapInfo, GainMapSource};
-
-        // Parse ISO 21496-1 metadata; fall back to defaults on failure.
-        // JXL jhgm bundles store raw GainMapMetadata (no version byte prefix).
-        // The version byte is part of the AVIF ToneMapImage envelope, not the
-        // metadata itself. `JxlJhgm` is the canonical name for these bytes
-        // (same payload as the deprecated `JpegApp2` variant).
-        let params = zenmeta::gainmap::parse_iso21496_metadata(
-            &bundle.metadata,
-            zenmeta::gainmap::Iso21496Format::JxlJhgm,
+        let metadata = bundle_to_gain_map_info(&bundle);
+        zencodec::gainmap::GainMapSource::new(
+            bundle.gain_map_codestream,
+            ImageFormat::Jxl,
+            metadata,
         )
-        .unwrap_or_else(|_| {
-            zencodec::gainmap::GainMapMetadata::sdr_to_hdr_stops(1.0)
-                .expect("1-stop SDR-to-HDR fallback is valid")
-        });
+    }
 
-        // Probe the bare JXL codestream to get gain map image dimensions.
-        let (width, height, channels) = if let Ok(gm_info) = probe(&bundle.gain_map_codestream) {
-            let ch = if gm_info.is_gray { 1u8 } else { 3u8 };
-            (gm_info.width, gm_info.height, ch)
+    /// Attach `GainMapSource` (and, when `surface_components` is true, the
+    /// decoded [`zencodec::decode::DecodedGainMap`]) onto [`DecodeDetails`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_gain_map_extras(
+        details: &mut DecodeDetails,
+        gm: jxl::api::GainMapBundle,
+        surface_components: bool,
+        native_limits: Option<&JxlLimits>,
+        parallel: Option<bool>,
+        stop_arc: Option<Arc<dyn Stop>>,
+        step_stop: Option<&dyn Stop>,
+        alloc_pref: zencodec::resources::AllocPreference,
+        cms: &CmsProvider,
+    ) -> Result<(), At<JxlError>> {
+        if surface_components {
+            let gm_result = decode_with_still_admission_and_cms(
+                &gm.gain_map_codestream,
+                native_limits,
+                &[],
+                parallel,
+                stop_arc,
+                step_stop,
+                true,
+                false,
+                alloc_pref,
+                None,
+                cms,
+            )?;
+            let params = zenmeta::gainmap::parse_iso21496_metadata(
+                &gm.metadata,
+                zenmeta::gainmap::Iso21496Format::JxlJhgm,
+            )
+            .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
+            let mut source = bundle_to_gain_map_source(gm);
+            source.metadata.params = params;
+            let mut gm_info = source.metadata.clone();
+            let order = gm_result.pixels.format().layout().order();
+            let channels = match order {
+                zenpixels::ChannelOrder::Gray => 1,
+                zenpixels::ChannelOrder::Rgb => 3,
+                _ => {
+                    return Err(whereat::at!(JxlError::MalformedImage(
+                        "jhgm: expected gray or RGB gain samples".into()
+                    )));
+                }
+            };
+            gm_info.bit_depth = gm_result.info.bit_depth.unwrap_or(8);
+            let gain_pixels = gm_result
+                .pixels
+                .relabel_color(zenpixels::ColorSpace::untagged(
+                    channels,
+                    zenpixels::AlphaMode::None,
+                ))
+                .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
+            let gain = zencodec::decode::DecodedGainMap::try_new(gain_pixels, gm_info)
+                .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
+            details.extensions.insert(gain);
+            details.extensions.insert(source);
         } else {
-            // Codestream too short or invalid — dimensions unknown.
-            (0, 0, 1)
-        };
-
-        let metadata = GainMapInfo::new(params, width, height, channels);
-        GainMapSource::new(bundle.gain_map_codestream, ImageFormat::Jxl, metadata)
+            details.extensions.insert(bundle_to_gain_map_source(gm));
+        }
+        Ok(())
     }
 
     /// Exact `#![no_std]` `2^stops` in `f32` (bit-exact at integer stops,
@@ -2276,7 +2354,7 @@ mod decoding {
     /// misrepresent the image.
     #[cfg(feature = "reconstruct-hdr")]
     #[allow(clippy::too_many_arguments)]
-    fn reconstruct_hdr_base(
+    pub(crate) fn reconstruct_hdr_base(
         base: zenpixels::PixelBuf,
         mut info: ImageInfo,
         bundle: &jxl::api::GainMapBundle,
@@ -2286,6 +2364,7 @@ mod decoding {
         parallel: Option<bool>,
         stop: &dyn Stop,
         alloc_pref: zencodec::resources::AllocPreference,
+        cms: &CmsProvider,
     ) -> Result<(zenpixels::PixelBuf, ImageInfo), At<JxlError>> {
         use zenpixels_convert::gainmap::{
             GainMapApplier, GainMapApplyConfig, GainMapOrientation, apply_gain_map_with,
@@ -2344,15 +2423,18 @@ mod decoding {
         // limits + allocation preference as the base decode) and apply it.
         // `adjust_orientation = true`, `reject_progressive = false` matches
         // `decode_with_options`.
-        let gm_result = decode_with_options_oriented(
+        let gm_result = decode_with_still_admission_and_cms(
             &bundle.gain_map_codestream,
             native_limits,
             &[],
             parallel,
             None,
+            Some(stop),
             true,
             false,
             alloc_pref,
+            None,
+            cms,
         )?;
         let gm_pixels = gm_result.pixels;
         let channels = match (
@@ -2582,6 +2664,7 @@ mod decoding {
     pub struct JxlDecoderConfig {
         max_still_codestream_level: JxlCodestreamLevel,
         animation_frame_headers: Option<NonZeroU64>,
+        cms: CmsProvider,
     }
 
     impl JxlDecoderConfig {
@@ -2612,6 +2695,27 @@ mod decoding {
         #[must_use]
         pub fn with_level10_animation(mut self, max_frame_headers: NonZeroU64) -> Self {
             self.animation_frame_headers = Some(max_frame_headers);
+            self
+        }
+
+        /// Install a custom color-management provider (`JxlCms`) for ICC and
+        /// CMYK transforms on coalesced decode operations.
+        ///
+        /// By default (with the `cms` feature enabled), pure-Rust Little CMS
+        /// ([`crate::Lcms`]) is installed.
+        #[must_use]
+        pub fn with_cms<C: jxl::api::JxlCms + Sync + 'static>(mut self, cms: C) -> Self {
+            self.cms = CmsProvider::Custom(Arc::new(cms));
+            self
+        }
+
+        /// Disable color-management transforms (ICC / CMYK CMS stage).
+        ///
+        /// Standard sRGB / P3 / BT.2020 / grayscale images without CMS
+        /// conversion remain unaffected.
+        #[must_use]
+        pub fn without_cms(mut self) -> Self {
+            self.cms = CmsProvider::Disabled;
             self
         }
 
@@ -2677,6 +2781,7 @@ mod decoding {
                 extract_gain_map: false,
                 gain_map_render: zencodec::gainmap::GainMapRender::default(),
                 orientation: OrientationHint::Preserve,
+                cms: self.cms,
             }
         }
     }
@@ -2723,18 +2828,17 @@ mod decoding {
 
     /// Per-operation decode job for JPEG XL.
     pub struct JxlDecodeJob {
-        limits: Option<ResourceLimits>,
-        policy: DecodePolicy,
-        pulse: Option<zencodec::SharedPulse>,
-        max_still_codestream_level: JxlCodestreamLevel,
-        animation_frame_headers: Option<NonZeroU64>,
-        start_frame_index: u32,
-        extract_gain_map: bool,
-        /// Gain-map rendition intent (zencodec 0.1.21). `Components` (and
-        /// `ReconstructHdr`, downgraded — zenjxl surfaces, it does not apply)
-        /// additionally decodes the jhgm gain-map codestream into a
-        /// [`zencodec::decode::DecodedGainMap`]. Default `BaseOnly`.
-        gain_map_render: zencodec::gainmap::GainMapRender,
+        pub(crate) limits: Option<ResourceLimits>,
+        pub(crate) policy: DecodePolicy,
+        pub(crate) pulse: Option<zencodec::SharedPulse>,
+        pub(crate) max_still_codestream_level: JxlCodestreamLevel,
+        pub(crate) animation_frame_headers: Option<NonZeroU64>,
+        pub(crate) start_frame_index: u32,
+        pub(crate) extract_gain_map: bool,
+        /// Gain-map rendition intent. `Components` (and `ReconstructHdr` when
+        /// `reconstruct-hdr` is off) decodes the `jhgm` gain-map codestream
+        /// into a [`zencodec::decode::DecodedGainMap`]. Default `BaseOnly`.
+        pub(crate) gain_map_render: zencodec::gainmap::GainMapRender,
         /// How to handle the image's stored EXIF/container orientation.
         ///
         /// Default [`OrientationHint::Preserve`] — the zencodec ecosystem
@@ -2749,7 +2853,8 @@ mod decoding {
         ///
         /// [`CorrectAndTransform`]: OrientationHint::CorrectAndTransform
         /// [`ExactTransform`]: OrientationHint::ExactTransform
-        orientation: OrientationHint,
+        pub(crate) orientation: OrientationHint,
+        pub(crate) cms: CmsProvider,
     }
 
     impl JxlDecodeJob {
@@ -2763,7 +2868,8 @@ mod decoding {
         ///
         /// Defaults to `false` — gain map data is skipped even when present.
         /// [`GainMapPresence`](zencodec::gainmap::GainMapPresence) on [`ImageInfo`] is
-        /// always populated regardless of this flag.
+        /// populated on full and incremental decodes (`Unknown` on header-only
+        /// container probes where trailing `jhgm` boxes have not been parsed).
         pub fn with_extract_gain_map(mut self, extract: bool) -> Self {
             self.extract_gain_map = extract;
             self
@@ -2786,8 +2892,18 @@ mod decoding {
             self
         }
 
+        /// Build a concrete native incremental (sans-I/O) JPEG XL decoder
+        /// without [`zencodec::decode::FusedIncrementalDecoder`] erasure.
+        #[must_use]
+        pub fn incremental_decoder(
+            self,
+            preferred: &[PixelFormat],
+        ) -> crate::JxlIncrementalDecoder {
+            crate::JxlIncrementalDecoder::new(self, preferred)
+        }
+
         /// Strip metadata fields from an `ImageInfo` according to the decode policy.
-        fn apply_policy(info: ImageInfo, policy: &DecodePolicy) -> ImageInfo {
+        pub(crate) fn apply_policy(info: ImageInfo, policy: &DecodePolicy) -> ImageInfo {
             let mut info = info;
             if !policy.resolve_icc(true) {
                 info.source_color.icc_profile = None;
@@ -2802,7 +2918,7 @@ mod decoding {
         }
 
         /// Convert native JxlInfo into zencodec ImageInfo.
-        fn jxl_info_to_image_info(info: &JxlInfo) -> ImageInfo {
+        pub(crate) fn jxl_info_to_image_info(info: &JxlInfo) -> ImageInfo {
             let mut image_info = ImageInfo::new(info.width, info.height, ImageFormat::Jxl)
                 .with_alpha(info.has_alpha)
                 .with_bit_depth(info.bit_depth.unwrap_or(8))
@@ -2817,7 +2933,7 @@ mod decoding {
                 image_info = image_info.with_sequence(zencodec::ImageSequence::Animation {
                     frame_count: None,
                     loop_count: None,
-                    random_access: true,
+                    random_access: false,
                 });
             }
 
@@ -2860,7 +2976,7 @@ mod decoding {
         }
 
         /// Convert ResourceLimits to native JxlLimits.
-        fn to_native_limits(limits: &Option<ResourceLimits>) -> Option<JxlLimits> {
+        pub(crate) fn to_native_limits(limits: &Option<ResourceLimits>) -> Option<JxlLimits> {
             limits.as_ref().map(|l| JxlLimits {
                 max_pixels: l.max_pixels,
                 max_memory_bytes: l.max_memory_bytes,
@@ -2877,11 +2993,12 @@ mod decoding {
                 .pulse
                 .clone()
                 .map(|pulse| Arc::new(pulse) as Arc<dyn Stop>);
-            probe_output(
+            probe_output_with_cms(
                 data,
                 Self::decoder_adjust_orientation(self.orientation),
                 Some(admission),
                 stop,
+                &self.cms,
             )
         }
     }
@@ -2940,7 +3057,7 @@ mod decoding {
         /// `false`) the result is always `false` and
         /// [`extra_orientation`](Self::extra_orientation) is `Identity` — i.e. the
         /// pixels are emitted exactly as stored.
-        fn decoder_adjust_orientation(hint: OrientationHint) -> bool {
+        pub(crate) fn decoder_adjust_orientation(hint: OrientationHint) -> bool {
             match hint {
                 OrientationHint::Preserve => false,
                 OrientationHint::Correct => true,
@@ -2966,7 +3083,7 @@ mod decoding {
         ///   decoder baked the intrinsic correction; apply `t` on top.
         /// - [`ExactTransform(t)`](OrientationHint::ExactTransform): the decoder
         ///   emitted stored pixels (EXIF ignored); apply `t` literally.
-        fn extra_orientation(hint: OrientationHint) -> Orientation {
+        pub(crate) fn extra_orientation(hint: OrientationHint) -> Orientation {
             match hint {
                 OrientationHint::Preserve | OrientationHint::Correct => Orientation::Identity,
                 OrientationHint::CorrectAndTransform(t) | OrientationHint::ExactTransform(t) => t,
@@ -2990,7 +3107,10 @@ mod decoding {
         ///   net transform is Identity, e.g. `ExactTransform(Identity)` or `Correct`
         ///   on an upright image — a consumer must never re-apply a stale tag). The
         ///   *extra* transform's axis-swap is folded into the reported dims.
-        fn report_probe_for_hint(mut info: ImageInfo, hint: OrientationHint) -> ImageInfo {
+        pub(crate) fn report_probe_for_hint(
+            mut info: ImageInfo,
+            hint: OrientationHint,
+        ) -> ImageInfo {
             if !Self::hint_bakes(hint) {
                 return info;
             }
@@ -3021,7 +3141,7 @@ mod decoding {
         /// [`DecodeOutput`] keeps the source-encoding details and any gain-map
         /// extensions intact — those are reattached by the caller after this
         /// transform.
-        fn apply_orientation_to_pixels(
+        pub(crate) fn apply_orientation_to_pixels(
             pixels: PixelBuf,
             mut info: ImageInfo,
             hint: OrientationHint,
@@ -3229,6 +3349,7 @@ mod decoding {
                     extract_gain_map: self.extract_gain_map,
                     gain_map_render: self.gain_map_render,
                     orientation: self.orientation,
+                    cms: self.cms,
                 })
             })()
             .map_err(zencodec::CodecError::of)
@@ -3252,18 +3373,274 @@ mod decoding {
             sink: &mut dyn zencodec::decode::DecodeRowSink,
             preferred: &[PixelFormat],
         ) -> Result<OutputInfo, At<zencodec::CodecError>> {
-            // The helper drives the typed decode path and yields `Self::Error`
-            // (now `At<CodecError>`); the sink-error closure bridges via `From`.
-            zencodec::helpers::copy_decode_to_sink(self, data, sink, preferred, |e| {
-                JxlError::Sink(e).into()
-            })
+            (move || -> Result<OutputInfo, At<JxlError>> {
+                if let Some(ref limits) = self.limits {
+                    limits.check_input_size(data.len() as u64).map_err(|e| {
+                        whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
+                    })?;
+                }
+                let extra = Self::extra_orientation(self.orientation);
+                let reconstruct_in_stored_order = cfg!(feature = "reconstruct-hdr")
+                    && matches!(
+                        self.gain_map_render,
+                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. }
+                    );
+
+                // Direct-write fast path: single header parse, decode straight
+                // into compatible caller-owned single-slab sink storage without
+                // allocating or copying an intermediate raster.
+                if sink.prefers_direct_write()
+                    && extra.is_identity()
+                    && !reconstruct_in_stored_order
+                {
+                    let native_limits = Self::to_native_limits(&self.limits);
+                    let parallel = policy_to_parallel(&self.limits);
+                    let alloc_pref = self
+                        .limits
+                        .as_ref()
+                        .map(|l| l.prefer_fallible_allocations)
+                        .unwrap_or_default();
+                    let stop_arc: Option<Arc<dyn Stop>> =
+                        self.pulse.clone().map(|p| Arc::new(p) as Arc<dyn Stop>);
+                    let reject_progressive = !self.policy.resolve_progressive(true);
+                    let adjust_orientation = Self::decoder_adjust_orientation(self.orientation);
+                    let admission = HeaderAdmission {
+                        mode: CodestreamAdmission::Still(self.max_still_codestream_level),
+                        limits: self.limits.as_ref(),
+                        orientation: self.orientation,
+                    };
+                    let cms = self.cms.clone();
+                    let make_options = || {
+                        let mut options = JxlDecoderOptions::default();
+                        options.adjust_orientation = adjust_orientation;
+                        options.reject_progressive = reject_progressive;
+                        cms.apply(&mut options);
+                        if let Some(p) = parallel {
+                            options.parallel = p;
+                        }
+                        if let Some(stop) = &stop_arc {
+                            options.stop = stop.clone();
+                        }
+                        options
+                    };
+                    let mut input: &[u8] = &data;
+                    let mut decoder =
+                        read_header_with_stop(&mut input, make_options, Some(admission), None)?;
+                    let meta = configure_decoder_header(
+                        &mut decoder,
+                        preferred,
+                        native_limits.as_ref(),
+                        cms.has_cms(),
+                        true,
+                    )?;
+                    let decoder = match decoder
+                        .process(&mut input)
+                        .map_err(|e| e.map_error(map_err))?
+                    {
+                        ProcessingResult::Complete { result } => result,
+                        ProcessingResult::NeedsMoreInput { .. } => {
+                            return Err(whereat::at!(JxlError::UnexpectedEof(
+                                "JXL: insufficient data for frame".into(),
+                            )));
+                        }
+                    };
+                    let hdr = hdr_metadata(&data, meta.intensity_target);
+                    let mut row_meta = RowMetadata::default();
+                    if meta.origin != zenpixels::ColorOrigin::assumed() {
+                        row_meta.origin = Some(meta.origin.clone());
+                    }
+                    row_meta.hdr = hdr.clone();
+
+                    sink.begin(meta.width, meta.height, meta.spec.clone())
+                        .map_err(|e| whereat::at!(JxlError::Sink(e)))?;
+
+                    let final_decoder = if sink.max_buffer_rows().get() >= meta.height {
+                        let mut view = sink
+                            .provide_buffer_with_metadata(
+                                BatchMeta::final_rows(0),
+                                StripDimensions::new(meta.width, meta.height),
+                                &meta.spec,
+                                &row_meta,
+                            )
+                            .map_err(|e| whereat::at!(JxlError::Sink(e)))?;
+                        if view.width() != meta.width
+                            || view.height() != meta.height
+                            || view.format() != &meta.spec
+                        {
+                            return Err(whereat::at!(JxlError::Sink(
+                                "sink returned a buffer with a different geometry or descriptor"
+                                    .into(),
+                            )));
+                        }
+                        if let Some((slab, stride)) = view.as_strided_mut()
+                            && direct_output_buffer_compatible(
+                                slab,
+                                stride,
+                                meta.height as usize,
+                                meta.bytes_per_row,
+                                meta.chosen.channel_type,
+                            )
+                        {
+                            let output = JxlOutputBuffer::new_with_stride(
+                                slab,
+                                meta.height as usize,
+                                meta.bytes_per_row,
+                                stride,
+                            );
+                            let done = match decoder
+                                .process(&mut input, &mut [output])
+                                .map_err(|e| e.map_error(map_err))?
+                            {
+                                ProcessingResult::Complete { result } => result,
+                                ProcessingResult::NeedsMoreInput { .. } => {
+                                    return Err(whereat::at!(JxlError::UnexpectedEof(
+                                        "JXL: insufficient data for pixels".into(),
+                                    )));
+                                }
+                            };
+                            if meta.should_clamp_f32(&hdr) {
+                                clamp_f32_strided(
+                                    slab,
+                                    meta.height as usize,
+                                    meta.bytes_per_row,
+                                    stride,
+                                );
+                            }
+                            done
+                        } else {
+                            let mut buf = alloc_pixel_storage(
+                                meta.chosen.channel_type,
+                                alloc_pref,
+                                meta.buf_size,
+                            )?;
+                            let output = JxlOutputBuffer::new(
+                                buf.as_bytes_mut(),
+                                meta.height as usize,
+                                meta.bytes_per_row,
+                            );
+                            let done = match decoder
+                                .process(&mut input, &mut [output])
+                                .map_err(|e| e.map_error(map_err))?
+                            {
+                                ProcessingResult::Complete { result } => result,
+                                ProcessingResult::NeedsMoreInput { .. } => {
+                                    return Err(whereat::at!(JxlError::UnexpectedEof(
+                                        "JXL: insufficient data for pixels".into(),
+                                    )));
+                                }
+                            };
+                            if meta.should_clamp_f32(&hdr) {
+                                clamp_f32_buf(buf.as_bytes_mut());
+                            }
+                            let src = zenpixels::ByteStorage::as_bytes(&buf);
+                            for y in 0..meta.height {
+                                let start = y as usize * meta.bytes_per_row;
+                                view.row_mut(y)
+                                    .copy_from_slice(&src[start..start + meta.bytes_per_row]);
+                            }
+                            done
+                        }
+                    } else {
+                        let mut buf = alloc_pixel_storage(
+                            meta.chosen.channel_type,
+                            alloc_pref,
+                            meta.buf_size,
+                        )?;
+                        let output = JxlOutputBuffer::new(
+                            buf.as_bytes_mut(),
+                            meta.height as usize,
+                            meta.bytes_per_row,
+                        );
+                        let done = match decoder
+                            .process(&mut input, &mut [output])
+                            .map_err(|e| e.map_error(map_err))?
+                        {
+                            ProcessingResult::Complete { result } => result,
+                            ProcessingResult::NeedsMoreInput { .. } => {
+                                return Err(whereat::at!(JxlError::UnexpectedEof(
+                                    "JXL: insufficient data for pixels".into(),
+                                )));
+                            }
+                        };
+                        if meta.should_clamp_f32(&hdr) {
+                            clamp_f32_buf(buf.as_bytes_mut());
+                        }
+                        let mut pixels = adopt_pixels(
+                            buf,
+                            meta.width,
+                            meta.height,
+                            meta.bytes_per_row,
+                            meta.spec.clone(),
+                        )?
+                        .with_origin(meta.origin.clone())
+                        .with_hdr(hdr);
+                        crate::decode::measure_integer_depth(&mut pixels);
+                        sink.push_rows(BatchMeta::final_rows(0), pixels.as_view())
+                            .map_err(|e| whereat::at!(JxlError::Sink(e)))?;
+                        done
+                    };
+
+                    // Drain trailing boxes so stop/limit errors surface consistently.
+                    match final_decoder.process(&mut input) {
+                        Ok(_) => {}
+                        Err(error)
+                            if error.error().stop_reason().is_some()
+                                || error.error().kind() == jxl::api::ErrorClass::LimitExceeded =>
+                        {
+                            return Err(error.map_error(map_err));
+                        }
+                        Err(_) => {}
+                    }
+                    if let Some(stop) = &stop_arc {
+                        stop.check()
+                            .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
+                    }
+                    sink.finish().map_err(|e| whereat::at!(JxlError::Sink(e)))?;
+
+                    let applied =
+                        still_output_orientation(self.orientation, meta.intrinsic_orientation);
+                    let has_alpha = meta.spec.layout().order().has_alpha_slot();
+                    return Ok(OutputInfo::full_decode(meta.width, meta.height, meta.spec)
+                        .with_alpha(has_alpha)
+                        .with_orientation_applied(applied));
+                }
+
+                // Forwarding sinks (`!prefers_direct_write()`), extra orientation
+                // transforms, or HDR gain-map reconstruction: decode once via the
+                // shared native decoder and lend the completed view via `push_rows`.
+                let orientation_hint = self.orientation;
+                let dec = JxlDecoder {
+                    data,
+                    limits: self.limits,
+                    policy: self.policy,
+                    pulse: self.pulse,
+                    max_still_codestream_level: self.max_still_codestream_level,
+                    preferred: preferred.to_vec(),
+                    extract_gain_map: self.extract_gain_map,
+                    gain_map_render: self.gain_map_render,
+                    orientation: orientation_hint,
+                    cms: self.cms,
+                };
+                let (output, intrinsic_orientation) = dec.decode_inner()?;
+                let ps = output.pixels();
+                let desc = ps.format().clone();
+                let w = ps.width();
+                let h = ps.height();
+                sink.begin(w, h, desc.clone())
+                    .map_err(|e| whereat::at!(JxlError::Sink(e)))?;
+                sink.push_rows(BatchMeta::final_rows(0), ps)
+                    .map_err(|e| whereat::at!(JxlError::Sink(e)))?;
+                sink.finish().map_err(|e| whereat::at!(JxlError::Sink(e)))?;
+                let applied = still_output_orientation(orientation_hint, intrinsic_orientation);
+                Ok(OutputInfo::full_decode(w, h, desc.clone())
+                    .with_alpha(desc.layout().order().has_alpha_slot())
+                    .with_orientation_applied(applied))
+            })()
+            .map_err(zencodec::CodecError::of)
         }
 
-        /// Incremental (sans-I/O) decode: the header is reported as soon as
-        /// it probes, and the image decodes through `push_decoder` once the
-        /// whole file is offered. The JXL core reads through a resumable
-        /// bitstream input; a native decoder that feeds it as bytes arrive
-        /// is a follow-up.
+        /// Native incremental (sans-I/O) decode backed directly by
+        /// [`jxl::api::JxlDecoderInner`].
         fn dyn_incremental_decoder(
             self,
             preferred: &[PixelFormat],
@@ -3272,7 +3649,7 @@ mod decoding {
             zencodec::decode::BoxedError,
         > {
             Ok(zencodec::decode::erase_incremental(
-                zencodec::helpers::WholeFileIncremental::new(self, preferred),
+                self.incremental_decoder(preferred),
             ))
         }
 
@@ -3291,18 +3668,25 @@ mod decoding {
                 let admission = HeaderAdmission {
                     mode,
                     limits: self.limits.as_ref(),
-                    orientation: OrientationHint::Correct,
+                    orientation: self.orientation,
                 };
                 let stop = self
                     .pulse
                     .clone()
                     .map(|pulse| Arc::new(pulse) as Arc<dyn Stop>);
                 // Populate info() without starting frame-header discovery.
-                let (info, _) = probe_output(&data, true, Some(admission), stop)?;
-                let image_info = Arc::new(Self::apply_policy(
+                let (info, _) = probe_output_with_cms(
+                    &data,
+                    Self::decoder_adjust_orientation(self.orientation),
+                    Some(admission),
+                    stop,
+                    &self.cms,
+                )?;
+                let image_info = Self::report_probe_for_hint(
                     Self::jxl_info_to_image_info(&info),
-                    &self.policy,
-                ));
+                    self.orientation,
+                );
+                let image_info = Arc::new(Self::apply_policy(image_info, &self.policy));
                 Ok(JxlAnimationFrameDecoder {
                     data: data.into_owned(),
                     limits: self.limits,
@@ -3310,6 +3694,8 @@ mod decoding {
                     pulse: self.pulse,
                     preferred: preferred.to_vec(),
                     mode,
+                    orientation: self.orientation,
+                    cms: self.cms,
                     frames: None,
                     failure: None,
                     image_info: Some(image_info),
@@ -3335,185 +3721,137 @@ mod decoding {
         gain_map_render: zencodec::gainmap::GainMapRender,
         /// Orientation handling inherited from the [`JxlDecodeJob`].
         orientation: OrientationHint,
+        cms: CmsProvider,
+    }
+
+    impl JxlDecoder<'_> {
+        fn decode_inner(self) -> Result<(DecodeOutput, u8), At<JxlError>> {
+            let native_limits = JxlDecodeJob::to_native_limits(&self.limits);
+            let parallel = policy_to_parallel(&self.limits);
+            let alloc_pref = self
+                .limits
+                .as_ref()
+                .map(|l| l.prefer_fallible_allocations)
+                .unwrap_or_default();
+            let stop_arc: Option<Arc<dyn Stop>> = self.pulse.map(|p| Arc::new(p) as Arc<dyn Stop>);
+            let stop_for_sub = stop_arc.clone();
+            let reject_progressive = !self.policy.resolve_progressive(true);
+            let adjust_orientation = JxlDecodeJob::decoder_adjust_orientation(self.orientation);
+            // A subsampled gain map lives on the stored base image's grid.
+            // Apply the caller's combined transform to the reconstructed pixels.
+            let reconstruct_in_stored_order = cfg!(feature = "reconstruct-hdr")
+                && matches!(
+                    self.gain_map_render,
+                    zencodec::gainmap::GainMapRender::ReconstructHdr { .. }
+                );
+            let result = decode_with_still_admission_and_cms(
+                &self.data,
+                native_limits.as_ref(),
+                &self.preferred,
+                parallel,
+                stop_arc,
+                None,
+                adjust_orientation && !reconstruct_in_stored_order,
+                reject_progressive,
+                alloc_pref,
+                Some(HeaderAdmission {
+                    mode: CodestreamAdmission::Still(self.max_still_codestream_level),
+                    limits: self.limits.as_ref(),
+                    orientation: self.orientation,
+                }),
+                &self.cms,
+            )?;
+
+            let intrinsic_orientation = result.info.intrinsic_orientation;
+            let mut info = JxlDecodeJob::apply_policy(
+                JxlDecodeJob::jxl_info_to_image_info(&result.info),
+                &self.policy,
+            );
+            info = apply_gain_map_presence(info, result.gain_map.as_ref(), true);
+            let pixels = result.pixels;
+            let (surface_components, reconstruct_target): (bool, Option<Option<f32>>) =
+                match self.gain_map_render {
+                    zencodec::gainmap::GainMapRender::BaseOnly => (false, None),
+                    zencodec::gainmap::GainMapRender::Components => (true, None),
+                    #[cfg(feature = "reconstruct-hdr")]
+                    zencodec::gainmap::GainMapRender::ReconstructHdr { target_headroom } => {
+                        (false, Some(target_headroom))
+                    }
+                    #[cfg(not(feature = "reconstruct-hdr"))]
+                    zencodec::gainmap::GainMapRender::ReconstructHdr { .. } => (true, None),
+                    _ => {
+                        return Err(whereat::at!(JxlError::InvalidInput(
+                            "unrecognized GainMapRender mode".into()
+                        )));
+                    }
+                };
+            #[cfg(not(feature = "reconstruct-hdr"))]
+            let _ = reconstruct_target;
+
+            #[cfg(feature = "reconstruct-hdr")]
+            let (pixels, info) = match (reconstruct_target, result.gain_map.as_ref()) {
+                (Some(target), Some(gm)) => {
+                    let stop_ref: &dyn Stop = match &stop_for_sub {
+                        Some(s) => &**s,
+                        None => &enough::Unstoppable,
+                    };
+                    reconstruct_hdr_base(
+                        pixels,
+                        info,
+                        gm,
+                        target,
+                        &self.preferred,
+                        native_limits.as_ref(),
+                        parallel,
+                        stop_ref,
+                        alloc_pref,
+                        &self.cms,
+                    )?
+                }
+                _ => (pixels, info),
+            };
+
+            let hint = if reconstruct_in_stored_order && adjust_orientation {
+                OrientationHint::ExactTransform(still_output_orientation(
+                    self.orientation,
+                    intrinsic_orientation,
+                ))
+            } else {
+                self.orientation
+            };
+            let (pixels, info) = JxlDecodeJob::apply_orientation_to_pixels(pixels, info, hint)?;
+
+            let mut details = DecodeDetails::new(info);
+            details.source_encoding = Some(Box::new(result.info));
+            if (self.extract_gain_map || surface_components)
+                && let Some(gm) = result.gain_map
+            {
+                attach_gain_map_extras(
+                    &mut details,
+                    gm,
+                    surface_components,
+                    native_limits.as_ref(),
+                    parallel,
+                    stop_for_sub,
+                    None,
+                    alloc_pref,
+                    &self.cms,
+                )?;
+            }
+            Ok((
+                DecodeOutput::from_parts(pixels, details),
+                intrinsic_orientation,
+            ))
+        }
     }
 
     impl zencodec::decode::Decode for JxlDecoder<'_> {
         type Error = At<zencodec::CodecError>;
 
         fn decode(self) -> Result<DecodeOutput, At<zencodec::CodecError>> {
-            (move || -> Result<DecodeOutput, At<JxlError>> {
-                let native_limits = JxlDecodeJob::to_native_limits(&self.limits);
-                let parallel = policy_to_parallel(&self.limits);
-                // Forward the caller's allocation-fallibility preference to the
-                // wrapper's untrusted output-buffer allocation. The direct
-                // (non-zencodec) decode API leaves this `CodecDefault`; here the
-                // zencodec adapter maps `ResourceLimits::prefer_fallible_allocations`.
-                let alloc_pref = self
-                    .limits
-                    .as_ref()
-                    .map(|l| l.prefer_fallible_allocations)
-                    .unwrap_or_default();
-                // The native decoder polls an owned view of the job's pulse.
-                let stop_arc: Option<Arc<dyn Stop>> =
-                    self.pulse.map(|p| Arc::new(p) as Arc<dyn Stop>);
-                #[cfg(feature = "reconstruct-hdr")]
-                let stop_for_apply = stop_arc.clone();
-                // Gate progressive content during decode when the policy forbids it.
-                // `resolve_progressive(true)` is true unless `allow_progressive`
-                // is explicitly `Some(false)`, so we only reject when the caller
-                // opted out. The decoder errors at the first progressive frame
-                // header; the header-only probe is unaffected.
-                let reject_progressive = !self.policy.resolve_progressive(true);
-                let adjust_orientation = JxlDecodeJob::decoder_adjust_orientation(self.orientation);
-                // A subsampled gain map lives on the stored base image's grid.
-                // Apply the caller's combined transform to the reconstructed pixels.
-                let reconstruct_in_stored_order = cfg!(feature = "reconstruct-hdr")
-                    && matches!(
-                        self.gain_map_render,
-                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. }
-                    );
-                let result = decode_with_still_admission(
-                    &self.data,
-                    native_limits.as_ref(),
-                    &self.preferred,
-                    parallel,
-                    stop_arc,
-                    adjust_orientation && !reconstruct_in_stored_order,
-                    reject_progressive,
-                    alloc_pref,
-                    Some(HeaderAdmission {
-                        mode: CodestreamAdmission::Still(self.max_still_codestream_level),
-                        limits: self.limits.as_ref(),
-                        orientation: self.orientation,
-                    }),
-                )?;
-
-                let info = JxlDecodeJob::apply_policy(
-                    JxlDecodeJob::jxl_info_to_image_info(&result.info),
-                    &self.policy,
-                );
-                let pixels = result.pixels;
-                // Gain-map rendition intent: Components decodes the jhgm gain-map
-                // codestream into a DecodedGainMap; ReconstructHdr applies it
-                // natively when the `reconstruct-hdr` feature is on, and
-                // downgrades to surfacing Components per the zencodec contract
-                // when it is off (reconstructs_hdr() is false — the base stays
-                // honestly labeled per its own descriptor). Unknown future modes
-                // are refused, never mis-rendered.
-                let (surface_components, reconstruct_target): (bool, Option<Option<f32>>) =
-                    match self.gain_map_render {
-                        zencodec::gainmap::GainMapRender::BaseOnly => (false, None),
-                        zencodec::gainmap::GainMapRender::Components => (true, None),
-                        #[cfg(feature = "reconstruct-hdr")]
-                        zencodec::gainmap::GainMapRender::ReconstructHdr { target_headroom } => {
-                            (false, Some(target_headroom))
-                        }
-                        #[cfg(not(feature = "reconstruct-hdr"))]
-                        zencodec::gainmap::GainMapRender::ReconstructHdr { .. } => (true, None),
-                        _ => {
-                            return Err(whereat::at!(JxlError::InvalidInput(
-                                "unrecognized GainMapRender mode".into()
-                            )));
-                        }
-                    };
-                #[cfg(not(feature = "reconstruct-hdr"))]
-                let _ = reconstruct_target;
-
-                // Native HDR reconstruction: apply the gain map to the decoded
-                // base. A ReconstructHdr request on a plain (no-jhgm) image is a
-                // normal decode — the base may itself be the HDR rendition.
-                #[cfg(feature = "reconstruct-hdr")]
-                let (pixels, info) = match (reconstruct_target, result.gain_map.as_ref()) {
-                    (Some(target), Some(gm)) => {
-                        let stop_ref: &dyn Stop = match &stop_for_apply {
-                            Some(s) => &**s,
-                            None => &enough::Unstoppable,
-                        };
-                        reconstruct_hdr_base(
-                            pixels,
-                            info,
-                            gm,
-                            target,
-                            &self.preferred,
-                            native_limits.as_ref(),
-                            parallel,
-                            stop_ref,
-                            alloc_pref,
-                        )?
-                    }
-                    _ => (pixels, info),
-                };
-
-                let hint = if reconstruct_in_stored_order && adjust_orientation {
-                    OrientationHint::ExactTransform(still_output_orientation(
-                        self.orientation,
-                        result.info.intrinsic_orientation,
-                    ))
-                } else {
-                    self.orientation
-                };
-                let (pixels, info) = JxlDecodeJob::apply_orientation_to_pixels(pixels, info, hint)?;
-
-                let mut output =
-                    DecodeOutput::new(pixels, info).with_source_encoding_details(result.info);
-                if (self.extract_gain_map || surface_components)
-                    && let Some(gm) = result.gain_map
-                {
-                    // Components: recursively decode the gain-map JXL codestream
-                    // (same resource limits as the base decode). Errors only when
-                    // a present gain map is malformed.
-                    if surface_components {
-                        // Same `alloc_pref` as the base decode so the gain-map
-                        // sub-image's untrusted output buffer honors the caller's
-                        // fallibility preference too. `adjust_orientation = true`,
-                        // `reject_progressive = false` matches `decode_with_options`.
-                        let gm_result = decode_with_options_oriented(
-                            &gm.gain_map_codestream,
-                            native_limits.as_ref(),
-                            &[],
-                            parallel,
-                            None,
-                            true,
-                            false,
-                            alloc_pref,
-                        )?;
-                        let params = zenmeta::gainmap::parse_iso21496_metadata(
-                            &gm.metadata,
-                            zenmeta::gainmap::Iso21496Format::JxlJhgm,
-                        )
-                        .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
-                        let mut source = bundle_to_gain_map_source(gm);
-                        source.metadata.params = params;
-                        let mut gm_info = source.metadata.clone();
-                        let order = gm_result.pixels.format().layout().order();
-                        let channels = match order {
-                            zenpixels::ChannelOrder::Gray => 1,
-                            zenpixels::ChannelOrder::Rgb => 3,
-                            _ => {
-                                return Err(whereat::at!(JxlError::MalformedImage(
-                                    "jhgm: expected gray or RGB gain samples".into()
-                                )));
-                            }
-                        };
-                        gm_info.bit_depth = gm_result.info.bit_depth.unwrap_or(8);
-                        let gain_pixels = gm_result
-                            .pixels
-                            .relabel_color(zenpixels::ColorSpace::untagged(
-                                channels,
-                                zenpixels::AlphaMode::None,
-                            ))
-                            .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
-                        let gain = zencodec::decode::DecodedGainMap::try_new(gain_pixels, gm_info)
-                            .map_err(|e| whereat::at!(JxlError::MalformedImage(e.to_string())))?;
-                        output = output.with_extras(gain);
-                        output = output.with_extras(source);
-                    } else {
-                        output = output.with_extras(bundle_to_gain_map_source(gm));
-                    }
-                }
-                Ok(output)
-            })()
-            .map_err(zencodec::CodecError::of)
+            self.decode_inner()
+                .map(|(output, _)| output)
+                .map_err(zencodec::CodecError::of)
         }
     }
 
@@ -3524,13 +3862,10 @@ mod decoding {
     /// Decodes all frames eagerly on first call to `render_next_frame()` — the
     /// jxl-rs decoder handles blending/disposal internally, producing
     /// fully composited frames.
-    /// An attempted decode that fails leaves this handle failed. A supplied
-    /// render pulse must share an owned view before eager decoding begins. A
-    /// sharing failure is returned as an invalid parameter with the original
-    /// [`PlanError`](zencodec::how_far::PlanError) as its cause. The caller can
-    /// retry with a shareable pulse. Buffered frames only check the borrowed
-    /// pulse before delivery. Native decoding polls both the owned render
-    /// pulse and the retained job pulse.
+    /// An attempted decode that fails leaves this handle failed. Native
+    /// decoding polls both the borrowed per-call render pulse (without
+    /// requiring `Pulse::share`) and the retained job pulse. Buffered frames
+    /// check both pulses before delivery.
     pub struct JxlAnimationFrameDecoder {
         data: Vec<u8>,
         limits: Option<ResourceLimits>,
@@ -3538,6 +3873,8 @@ mod decoding {
         pulse: Option<zencodec::SharedPulse>,
         preferred: Vec<PixelFormat>,
         mode: CodestreamAdmission,
+        orientation: OrientationHint,
+        cms: CmsProvider,
         /// Pre-decoded frames (lazily populated on first render_next_frame call).
         frames: Option<DecodedFrames>,
         failure: Option<AnimationFailure>,
@@ -3551,6 +3888,7 @@ mod decoding {
 
     struct DecodedFrames {
         frames: VecDeque<OwnedAnimationFrame>,
+        total_frames: u32,
         loop_count: Option<u32>,
     }
 
@@ -3580,23 +3918,6 @@ mod decoding {
         }
     }
 
-    struct AnimationStop {
-        job: Option<zencodec::SharedPulse>,
-        render: Option<zencodec::SharedPulse>,
-    }
-
-    impl Stop for AnimationStop {
-        fn check(&self) -> Result<(), enough::StopReason> {
-            if let Some(pulse) = &self.job {
-                pulse.check()?;
-            }
-            if let Some(pulse) = &self.render {
-                pulse.check()?;
-            }
-            Ok(())
-        }
-    }
-
     impl JxlAnimationFrameDecoder {
         fn check_stop(&self, pulse: Option<&dyn zencodec::Pulse>) -> Result<(), At<JxlError>> {
             for control in [
@@ -3621,24 +3942,14 @@ mod decoding {
                 return Err(failure.to_codec_error());
             }
             self.check_stop(pulse).map_err(zencodec::CodecError::of)?;
-            if self.frames.is_none() {
-                let render = pulse
-                    .map(|control| control.share())
-                    .transpose()
-                    .map_err(|error| {
-                        whereat::at!(zencodec::CodecError::from_parts(
-                            Some("zenjxl"),
-                            RequestError::Invalid(InvalidKind::Parameters).into(),
-                            Box::new(error),
-                        ))
-                    })?;
-                if let Err(error) = self.decode_all_frames(pulse, render) {
-                    // Do not restart native header-work accounting on a render retry.
-                    let failure = AnimationFailure(Arc::new(error));
-                    let error = failure.to_codec_error();
-                    self.failure = Some(failure);
-                    return Err(error);
-                }
+            if self.frames.is_none()
+                && let Err(error) = self.decode_all_frames(pulse)
+            {
+                // Do not restart native header-work accounting on a render retry.
+                let failure = AnimationFailure(Arc::new(error));
+                let error = failure.to_codec_error();
+                self.failure = Some(failure);
+                return Err(error);
             }
             Ok(())
         }
@@ -3647,32 +3958,27 @@ mod decoding {
         fn decode_all_frames(
             &mut self,
             pulse: Option<&dyn zencodec::Pulse>,
-            render: Option<zencodec::SharedPulse>,
         ) -> Result<(), At<JxlError>> {
-            // Per-frame output buffers are sized from the (untrusted) header
-            // dimensions, so they honor the caller's allocation-fallibility
-            // preference with a *fallible* site default. The direct decode API
-            // never reaches this path; only the zencodec adapter does, mapping
-            // `ResourceLimits::prefer_fallible_allocations`.
             let alloc_pref = self
                 .limits
                 .as_ref()
                 .map(|l| l.prefer_fallible_allocations)
                 .unwrap_or_default();
+            let native_limits = JxlDecodeJob::to_native_limits(&self.limits);
+            let job_stop = self.pulse.clone().map(|p| Arc::new(p) as Arc<dyn Stop>);
+            let step_stop: Option<&dyn Stop> = pulse.map(|p| p as &dyn Stop);
+            let adjust_orientation = JxlDecodeJob::decoder_adjust_orientation(self.orientation);
+            let cms = self.cms.clone();
 
-            let stop = (self.pulse.is_some() || render.is_some()).then(|| {
-                Arc::new(AnimationStop {
-                    job: self.pulse.clone(),
-                    render,
-                }) as Arc<dyn Stop>
-            });
             let make_options = || {
                 let mut options = JxlDecoderOptions::default();
+                options.adjust_orientation = adjust_orientation;
                 options.reject_progressive = !self.policy.resolve_progressive(true);
+                cms.apply(&mut options);
                 if let Some(parallel) = policy_to_parallel(&self.limits) {
                     options.parallel = parallel;
                 }
-                if let Some(stop) = &stop {
+                if let Some(stop) = &job_stop {
                     options.stop = stop.clone();
                 }
                 options
@@ -3680,105 +3986,41 @@ mod decoding {
             let admission = HeaderAdmission {
                 mode: self.mode,
                 limits: self.limits.as_ref(),
-                orientation: OrientationHint::Correct,
+                orientation: self.orientation,
             };
             let mut input: &[u8] = &self.data;
-            let mut decoder = read_header(&mut input, make_options, Some(admission))?;
+            let mut decoder =
+                read_header_with_stop(&mut input, make_options, Some(admission), step_stop)?;
 
             let basic_info = decoder.basic_info();
-            // Animation decodes use the default options (orientation adjusted):
-            // `size` is the display geometry and `orientation` is the residual
-            // (Identity). `coded_size` / `intrinsic_orientation` report the
-            // stored values.
-            let (width, height) = basic_info.size;
-            let (coded_width, coded_height) = basic_info.coded_size;
-            let has_alpha = basic_info
-                .extra_channels
-                .iter()
-                .any(|ec| matches!(ec.ec_type, ExtraChannel::Alpha));
             let animation_clock = basic_info
                 .animation
                 .as_ref()
                 .map(|a| (a.tps_numerator, a.tps_denominator));
-            let has_animation = basic_info.animation.is_some();
             let loop_count = basic_info.animation.as_ref().map(|a| a.num_loops);
-            let bit_depth_u8 = basic_info.bit_depth.bits_per_sample() as u8;
-            let orientation = basic_info.orientation as u8;
-            let intrinsic_orientation = basic_info.intrinsic_orientation as u8;
-            let is_gray = crate::decode::profile_is_grayscale(decoder.embedded_color_profile());
-            let num_extra = basic_info.extra_channels.len();
-            let xyb_encoded = !basic_info.uses_original_profile;
-            let extra_channels = crate::decode::convert_extra_channels(&basic_info.extra_channels);
-            let preview_size = basic_info.preview_size.map(|(w, h)| (w as u32, h as u32));
-            let intrinsic_size = basic_info.intrinsic_size.map(|(w, h)| (w as u32, h as u32));
-            let intensity_target = basic_info.tone_mapping.intensity_target;
-            let hdr = hdr_metadata(&self.data, intensity_target);
-            let min_nits = basic_info.tone_mapping.min_nits;
-            let relative_to_max_display = basic_info.tone_mapping.relative_to_max_display;
-            let linear_below = basic_info.tone_mapping.linear_below;
 
-            let (icc_profile, cicp) = extract_color_info(decoder.embedded_color_profile());
-
-            let chosen = choose_pixel_format(
-                &basic_info.bit_depth,
-                has_alpha,
-                is_gray,
-                num_extra,
+            let meta = configure_decoder_header(
+                &mut decoder,
                 &self.preferred,
+                native_limits.as_ref(),
+                cms.has_cms(),
+                true,
+            )?;
+            let hdr = hdr_metadata(&self.data, meta.intensity_target);
+            let clamp = meta.should_clamp_f32(&hdr);
+            let base_jxl_info = meta.to_jxl_info(hdr.clone(), None, None);
+            let base_image_info = JxlDecodeJob::apply_policy(
+                JxlDecodeJob::jxl_info_to_image_info(&base_jxl_info),
+                &self.policy,
             );
-
-            let channels = chosen.color_type.samples_per_pixel();
-            let bytes_per_sample = match chosen.channel_type {
-                zenpixels::SampleType::U8 => 1,
-                zenpixels::SampleType::U16 => 2,
-                zenpixels::SampleType::F32 => 4,
-                _ => 1,
-            };
-
-            let alpha = output_alpha(basic_info);
-            let origin = color_origin(decoder.embedded_color_profile(), cicp);
-            decoder.set_pixel_format(chosen.pixel_format.clone());
-            let spec = chosen.image_spec(decoder.output_color_profile(), alpha);
-
-            let width_u32 =
-                crate::decode::dim_to_u32(width, "width").map_err(|e| whereat::at!(e))?;
-            let height_u32 =
-                crate::decode::dim_to_u32(height, "height").map_err(|e| whereat::at!(e))?;
-            let coded_width_u32 = crate::decode::dim_to_u32(coded_width, "coded width")
-                .map_err(|e| whereat::at!(e))?;
-            let coded_height_u32 = crate::decode::dim_to_u32(coded_height, "coded height")
-                .map_err(|e| whereat::at!(e))?;
-
-            let (bytes_per_row, frame_buf_bytes) =
-                crate::decode::checked_buf_size(width, height, channels, bytes_per_sample)
-                    .map_err(|e| whereat::at!(e))?;
-
-            let is_f32 = matches!(
-                chosen.pixel_format.color_data_format,
-                Some(jxl::api::JxlDataFormat::F32 { .. })
-            );
-            // Only clamp when CICP explicitly tells us it's SDR.
-            // When CICP is absent (ICC-only), we don't know the gamut.
-            let clamp = is_f32
-                && hdr.content_light_level.is_none()
-                && hdr.mastering.is_none()
-                && cicp.is_some()
-                && !is_hdr_or_wide_gamut(cicp);
 
             let mut frames = VecDeque::new();
             let mut frame_index = 0u32;
-            // Bytes retained across frames (matches encoder-side accumulator) —
-            // used to gate against ResourceLimits.max_memory_bytes so a long
-            // animation cannot allocate without bound.
             let mut accumulated_bytes: u64 = 0;
-            // Track the final decoder so we can extract EXIF/XMP after the loop.
-            let mut final_decoder = None;
+            let final_decoder;
 
             loop {
                 self.check_stop(pulse)?;
-                // Gate frame count BEFORE allocating the next frame's buffer.
-                // `frame_index` is the count of frames seen so far, so the
-                // (frame_index + 1)th frame must satisfy max_frames.
                 if let Some(ref limits) = self.limits {
                     limits
                         .check_frames(frame_index.saturating_add(1))
@@ -3787,15 +4029,18 @@ mod decoding {
                         })?;
                 }
 
-                // Advance to frame info. This is where `reject_progressive`
-                // fires (at the frame header), so route through `map_err` to
-                // surface the dedicated `JxlError::ProgressiveRejected`.
-                let result = decoder
-                    .process(&mut input)
-                    .map_err(|e| e.map_error(map_err))?;
+                let result = match step_stop {
+                    Some(stop) => decoder.process_with_stop(&mut input, stop),
+                    None => decoder.process(&mut input),
+                }
+                .map_err(|e| e.map_error(map_err))?;
                 let decoder_fi = match result {
                     ProcessingResult::Complete { result } => result,
-                    ProcessingResult::NeedsMoreInput { .. } => break,
+                    ProcessingResult::NeedsMoreInput { .. } => {
+                        return Err(whereat::at!(JxlError::UnexpectedEof(
+                            "JXL: insufficient data for animation frame header".into(),
+                        )));
+                    }
                 };
                 self.check_stop(pulse)?;
 
@@ -3819,20 +4064,21 @@ mod decoding {
                     zencodec::animation::FrameDuration::from_millis(0)
                 };
 
-                // Decode pixels. The per-frame output buffer is sized from the
-                // (untrusted) header dimensions, so it honors `alloc_pref` with
-                // a *fallible* site default.
                 let mut buf =
-                    alloc_pixel_storage(chosen.channel_type, alloc_pref, frame_buf_bytes)?;
-                let output = JxlOutputBuffer::new(buf.as_bytes_mut(), height, bytes_per_row);
+                    alloc_pixel_storage(meta.chosen.channel_type, alloc_pref, meta.buf_size)?;
+                let output = JxlOutputBuffer::new(
+                    buf.as_bytes_mut(),
+                    meta.height as usize,
+                    meta.bytes_per_row,
+                );
 
-                let result = decoder_fi
-                    .process(&mut input, &mut [output])
-                    .map_err(|e| e.map_error(map_err))?;
+                let result = match step_stop {
+                    Some(stop) => decoder_fi.process_with_stop(&mut input, &mut [output], stop),
+                    None => decoder_fi.process(&mut input, &mut [output]),
+                }
+                .map_err(|e| e.map_error(map_err))?;
                 let next_decoder = match result {
                     ProcessingResult::Complete { result } => result,
-                    // Truncated input, not a bad parameter — matches the four
-                    // `NeedsMoreInput` sites in decode.rs.
                     ProcessingResult::NeedsMoreInput { .. } => {
                         return Err(whereat::at!(JxlError::UnexpectedEof(
                             "JXL: insufficient data for frame pixels".into(),
@@ -3840,27 +4086,30 @@ mod decoding {
                     }
                 };
 
-                // Skip frames before start_frame_index: decode them (jxl-rs
-                // requires sequential decode) but drop immediately instead of
-                // storing in the VecDeque.  This avoids holding all skipped
-                // frames in memory at peak.
                 if frame_index >= self.start_frame_index {
-                    // Track retained-memory growth and gate against limits
-                    // before pushing the new frame, mirroring the encoder
-                    // path (ResourceLimits.check_memory).
-                    accumulated_bytes = accumulated_bytes.saturating_add(frame_buf_bytes as u64);
+                    accumulated_bytes = accumulated_bytes.saturating_add(meta.buf_size as u64);
                     if let Some(ref limits) = self.limits {
                         limits.check_memory(accumulated_bytes).map_err(|e| {
                             whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind()))
                         })?;
                     }
                     if clamp {
-                        crate::decode::clamp_f32_buf(buf.as_bytes_mut());
+                        clamp_f32_buf(buf.as_bytes_mut());
                     }
-                    let pixel_buf =
-                        adopt_pixels(buf, width_u32, height_u32, bytes_per_row, spec.clone())?
-                            .with_origin(origin.clone())
-                            .with_hdr(hdr.clone());
+                    let pixel_buf = adopt_pixels(
+                        buf,
+                        meta.width,
+                        meta.height,
+                        meta.bytes_per_row,
+                        meta.spec.clone(),
+                    )?
+                    .with_origin(meta.origin.clone())
+                    .with_hdr(hdr.clone());
+                    let (pixel_buf, _) = JxlDecodeJob::apply_orientation_to_pixels(
+                        pixel_buf,
+                        base_image_info.clone(),
+                        self.orientation,
+                    )?;
                     frames.push_back(OwnedAnimationFrame::with_duration(
                         pixel_buf,
                         duration,
@@ -3871,75 +4120,61 @@ mod decoding {
                 frame_index += 1;
 
                 if !next_decoder.has_more_frames() {
-                    final_decoder = Some(next_decoder);
+                    final_decoder = next_decoder;
                     break;
                 }
                 decoder = next_decoder;
             }
 
-            // Extract EXIF and XMP metadata from container boxes.
-            // These may appear after the codestream, so they're only
-            // available after all frames have been decoded.
-            // (Boxes after the last codestream box need one more poll of the
-            // box parser; see `decode::decode_with_options_oriented`, zenjxl#22.)
-            let mut exif = final_decoder.as_mut().and_then(|d| d.take_exif());
-            let mut xmp = final_decoder.as_mut().and_then(|d| d.take_xmp());
-            if let Some(d) = final_decoder.take() {
-                macro_rules! merge_trailing {
-                    ($d:expr) => {{
-                        let mut d = $d;
-                        exif = d.take_exif().or(exif.take());
-                        xmp = d.take_xmp().or(xmp.take());
-                    }};
+            let mut final_decoder = final_decoder;
+            let mut exif = final_decoder.take_exif();
+            let mut xmp = final_decoder.take_xmp();
+            macro_rules! merge_trailing {
+                ($d:expr) => {{
+                    let mut d = $d;
+                    exif = d.take_exif().or(exif.take());
+                    xmp = d.take_xmp().or(xmp.take());
+                }};
+            }
+            let trailing = match step_stop {
+                Some(stop) => final_decoder.process_with_stop(&mut input, stop),
+                None => final_decoder.process(&mut input),
+            };
+            match trailing {
+                Ok(ProcessingResult::Complete { result }) => merge_trailing!(result),
+                Ok(ProcessingResult::NeedsMoreInput { fallback, .. }) => {
+                    merge_trailing!(fallback)
                 }
-                match d.process(&mut input) {
-                    Ok(ProcessingResult::Complete { result }) => merge_trailing!(result),
-                    Ok(ProcessingResult::NeedsMoreInput { fallback, .. }) => {
-                        merge_trailing!(fallback)
-                    }
-                    Err(error)
-                        if error.error().stop_reason().is_some()
-                            || error.error().kind() == jxl::api::ErrorClass::LimitExceeded =>
-                    {
-                        return Err(error.map_error(map_err));
-                    }
-                    Err(_) => {}
+                Err(error)
+                    if error.error().stop_reason().is_some()
+                        || error.error().kind() == jxl::api::ErrorClass::LimitExceeded =>
+                {
+                    return Err(error.map_error(map_err));
                 }
+                Err(_) => {}
             }
             self.check_stop(pulse)?;
 
-            let jxl_info = JxlInfo {
-                width: width_u32,
-                height: height_u32,
-                coded_width: coded_width_u32,
-                coded_height: coded_height_u32,
-                has_alpha,
-                has_animation,
-                bit_depth: Some(bit_depth_u8),
-                icc_profile,
-                orientation,
-                intrinsic_orientation,
-                cicp,
-                is_gray,
-                exif,
-                xmp,
-                extra_channels,
-                preview_size,
-                xyb_encoded,
-                intensity_target,
-                hdr,
-                min_nits,
-                relative_to_max_display,
-                linear_below,
-                intrinsic_size,
-            };
-            let image_info = Arc::new(JxlDecodeJob::apply_policy(
+            let jxl_info = meta.into_jxl_info(hdr, exif, xmp);
+            let mut image_info = JxlDecodeJob::report_probe_for_hint(
                 JxlDecodeJob::jxl_info_to_image_info(&jxl_info),
-                &self.policy,
-            ));
+                self.orientation,
+            );
+            if jxl_info.has_animation {
+                image_info = image_info.with_sequence(zencodec::ImageSequence::Animation {
+                    frame_count: Some(frame_index),
+                    loop_count,
+                    random_access: false,
+                });
+            }
+            let image_info = Arc::new(JxlDecodeJob::apply_policy(image_info, &self.policy));
 
             self.image_info = Some(image_info);
-            self.frames = Some(DecodedFrames { frames, loop_count });
+            self.frames = Some(DecodedFrames {
+                frames,
+                total_frames: frame_index,
+                loop_count,
+            });
 
             Ok(())
         }
@@ -3959,7 +4194,7 @@ mod decoding {
         }
 
         fn frame_count(&self) -> Option<u32> {
-            self.frames.as_ref().map(|f| f.frames.len() as u32)
+            self.frames.as_ref().map(|f| f.total_frames)
         }
 
         fn loop_count(&self) -> Option<u32> {

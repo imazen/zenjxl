@@ -50,13 +50,13 @@ zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f92
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
 jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "21b586c18b8d1a63ef7e3d72a222c533862ba7a6" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e2700cdecf47cf1b98259f99c7303ca429dc8d59" }
+zenjxl-decoder = { git = "https://github.com/lilith/zenjxl-decoder", rev = "f3a008f3d61e32cf62ac3b2e2ac9b0ea811d3f43" }
 butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
 garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
 linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 
 [dev-dependencies]
 # Raw-frame capture + lazy symbolization for the per-site allocation profiler
@@ -80,16 +80,21 @@ fast-ssim2 = "0.8.2"
 # Pure-Rust PNG loading for example harnesses (sweep_validate, proxy_policy_sweep,
 # fleetbench_repro) without pulling legacy zencodec/zenpixels dev edges.
 png = "0.18"
+# Dedicated 1/4/8-worker pool parity tests (already in lockfile via decoder/encoder).
+rayon = "1.12"
 
 [features]
 # Checked image collections; separate from metadata inventory and legacy decode jobs.
 collections = ["decode", "zencodec", "dep:bytemuck"]
 # Metadata rewriting does not require pixel decoding, encoding, or inventory.
 metadata-rewrite = ["dep:zenmeta", "zenmeta/rewrite", "zenmeta/gainmap"]
-default = ["encode", "decode"]
+default = ["encode", "decode", "cms"]
 # Container inventory is optional; ordinary metadata decode stays available.
 inventory = ["zencodec", "decode"]
-decode = ["dep:jxl", "dep:bytemuck"]
+decode = ["dep:jxl", "jxl/brob", "dep:bytemuck"]
+# Pure-Rust Little CMS (`lcms`) default color management for XYB+ICC and CMYK.
+# Pluggable via `JxlDecoderConfig::with_cms`; disable with `default-features = false`.
+cms = ["decode", "jxl/cms"]
 threads = ["decode", "jxl/threads"]
 encode = ["dep:jxl-encoder"]
 # Enable rayon-based per-frame parallelism inside the JXL encoder.
@@ -148,6 +153,10 @@ required-features = ["encode", "decode", "__expert"]
 [[example]]
 name = "proxy_policy_sweep"
 required-features = ["encode", "__expert"]
+
+[[example]]
+name = "qualify_corpus"
+required-features = ["decode", "zencodec", "cms"]
 
 # line-tables-only: file:line info for the peak-moment backtraces
 # (JXL_PEAK_TRACE_AT) and the per-site allocation profiler
