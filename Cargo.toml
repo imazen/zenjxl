@@ -49,7 +49,7 @@ zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f92
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
 jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "7b806f0dd39cb1f9183e6ba25c7abda8a3db0c9a" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "f6d7f750eba6e93d713e6c485114873d90f9f948" }
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "f5dcf69d59b80fe185d58d0eab72319f47c3ddd2" }
 butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
 garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
 linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
