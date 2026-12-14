@@ -472,3 +472,442 @@ fn nonshareable_render_pulse_honors_preflight_in_flight_cached_and_live_paths() 
         );
     }
 }
+
+struct CheckingSink {
+    expected: Vec<u8>,
+    width: u32,
+    height: u32,
+    fmt: Option<zenpixels::PixelFormat>,
+    buf: Vec<u8>,
+    finished: bool,
+}
+
+impl CheckingSink {
+    fn new(width: u32, height: u32, expected: Vec<u8>) -> Self {
+        Self {
+            expected,
+            width,
+            height,
+            fmt: None,
+            buf: Vec::new(),
+            finished: false,
+        }
+    }
+}
+
+impl DecodeRowSink for CheckingSink {
+    fn begin(&mut self, w: u32, h: u32, fmt: zenpixels::PixelFormat) -> Result<(), SinkError> {
+        assert_eq!((w, h), (self.width, self.height));
+        let bpp = fmt.layout().bytes_per_pixel();
+        self.buf = vec![0u8; w as usize * h as usize * bpp];
+        self.fmt = Some(fmt);
+        Ok(())
+    }
+
+    fn provide_next_buffer(
+        &mut self,
+        strip: RowStrip,
+        _fmt: &zenpixels::PixelFormat,
+    ) -> Result<zenpixels::PixelViewMut<'_>, SinkError> {
+        let fmt = self.fmt.as_ref().expect("begin called");
+        let stride = self.width as usize * fmt.layout().bytes_per_pixel();
+        let start = strip.y as usize * stride;
+        let end = start + strip.height as usize * stride;
+        zenpixels::PixelViewMut::new(
+            &mut self.buf[start..end],
+            self.width,
+            strip.height,
+            stride,
+            fmt,
+        )
+        .map_err(|e| -> SinkError { e.to_string().into() })
+    }
+
+    fn finish(&mut self) -> Result<(), SinkError> {
+        assert_eq!(self.buf, self.expected);
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// Non-gameable O(1)-canvas streaming proof: a 24-frame 512x512 RGB8 animation
+/// occupies 18 MiB uncompressed (0.75 MiB/frame), yet decodes cleanly under an
+/// 8 MiB `max_memory` budget through borrowed, owned, and sink renderers.
+#[cfg(feature = "encode")]
+#[test]
+fn streaming_animation_decodes_24_frames_under_tight_o1_memory_cap() {
+    use zencodec::animation::FrameDuration;
+    use zencodec::encode::{AnimationFrameEncoder, EncodeJob, EncoderConfig, Fidelity};
+    use zenjxl::JxlEncoderConfig;
+    use zenpixels::{PixelFormat, PixelView};
+
+    let width = 512u32;
+    let height = 512u32;
+    let frame_count = 24u32;
+    let stride = width as usize * 3;
+    let frame_bytes = stride * height as usize;
+    assert_eq!(frame_bytes, 786_432);
+    assert_eq!(frame_bytes * frame_count as usize, 18_874_368);
+
+    let make_frame = |idx: u32| -> Vec<u8> {
+        let mut buf = vec![0u8; frame_bytes];
+        let base_r = (idx * 11) as u8;
+        let base_g = (idx * 29 + 7) as u8;
+        let base_b = (idx * 53 + 13) as u8;
+        for y in 0..height as usize {
+            let row_start = y * stride;
+            let band = ((y / 32) as u8).wrapping_mul(17);
+            for x in 0..width as usize {
+                let p = row_start + x * 3;
+                buf[p] = base_r.wrapping_add(band);
+                buf[p + 1] = base_g.wrapping_add((x / 32) as u8);
+                buf[p + 2] = base_b;
+            }
+        }
+        buf
+    };
+
+    let mut enc = JxlEncoderConfig::new()
+        .with_fidelity(Fidelity::Lossless)
+        .job()
+        .with_limits(ResourceLimits::none().with_threading(zencodec::ThreadingPolicy::Sequential))
+        .animation_frame_encoder()
+        .unwrap();
+    let duration = FrameDuration::from_millis(40);
+    let rgb8 = PixelFormat::RGB8_SRGB;
+    for idx in 0..frame_count {
+        let raw = make_frame(idx);
+        let view = PixelView::new(&raw, width, height, stride, &rgb8).unwrap();
+        enc.push_frame(view, duration, None).unwrap();
+    }
+    let encoded = AnimationFrameEncoder::finish(enc, None).unwrap();
+
+    // 8 MiB is well below the 18 MiB uncompressed all-frames footprint, yet
+    // accommodates the O(1) single-canvas output plus native working set.
+    let tight_o1_cap = 8 * 1024 * 1024u64;
+    let limits = ResourceLimits::none()
+        .with_threading(zencodec::ThreadingPolicy::Sequential)
+        .with_max_memory(tight_o1_cap);
+    let preferred = [PixelFormat::RGB8_SRGB];
+
+    // 1. Borrowed `render_next_frame`
+    let mut borrowed_dec = JxlDecoderConfig::new()
+        .job()
+        .with_limits(limits)
+        .animation_frame_decoder(Cow::Borrowed(encoded.data()), &preferred)
+        .unwrap();
+    for idx in 0..frame_count {
+        let frame = borrowed_dec.render_next_frame(None).unwrap().unwrap();
+        assert_eq!(frame.frame_index(), idx);
+        assert_eq!(frame.duration(), duration);
+        assert_eq!(
+            frame.pixels().to_contiguous_bytes().unwrap().as_ref(),
+            make_frame(idx).as_slice()
+        );
+        assert_eq!(borrowed_dec.frame_count(), Some(frame_count));
+    }
+    assert!(borrowed_dec.render_next_frame(None).unwrap().is_none());
+
+    // 2. Owned `render_next_frame_owned`
+    let mut owned_dec = JxlDecoderConfig::new()
+        .job()
+        .with_limits(limits)
+        .animation_frame_decoder(Cow::Borrowed(encoded.data()), &preferred)
+        .unwrap();
+    for idx in 0..frame_count {
+        let frame = owned_dec.render_next_frame_owned(None).unwrap().unwrap();
+        assert_eq!(frame.frame_index(), idx);
+        assert_eq!(frame.duration(), duration);
+        assert_eq!(
+            frame.pixels().to_contiguous_bytes().unwrap().as_ref(),
+            make_frame(idx).as_slice()
+        );
+    }
+    assert!(owned_dec.render_next_frame_owned(None).unwrap().is_none());
+
+    // 3. Sink `render_next_frame_to_sink`
+    let mut sink_dec = JxlDecoderConfig::new()
+        .job()
+        .with_limits(limits)
+        .animation_frame_decoder(Cow::Borrowed(encoded.data()), &preferred)
+        .unwrap();
+    for idx in 0..frame_count {
+        let mut sink = CheckingSink::new(width, height, make_frame(idx));
+        let info = sink_dec
+            .render_next_frame_to_sink(None, &mut sink)
+            .unwrap()
+            .unwrap();
+        assert!(sink.finished);
+        assert_eq!(info.frame.unwrap().frame_index, idx);
+    }
+    assert!(
+        sink_dec
+            .render_next_frame_to_sink(None, &mut NoRows)
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Cap below one single 512x512 RGB8 canvas (768 KiB) must still fail upfront.
+    let mut too_small = JxlDecoderConfig::new()
+        .job()
+        .with_limits(ResourceLimits::none().with_max_memory(512 * 1024))
+        .animation_frame_decoder(Cow::Borrowed(encoded.data()), &preferred)
+        .unwrap();
+    let err = too_small.render_next_frame_owned(None).unwrap_err();
+    assert_eq!(
+        err.error().category(),
+        ErrorCategory::Resource(ResourceError::Limits(LimitKind::Memory))
+    );
+}
+
+#[test]
+fn mid_animation_borrowed_pulse_cancels_inside_native_work_and_latches() {
+    let data = fixture();
+    for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+        let mut dec = config(HEADERS)
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&data), &[])
+            .unwrap();
+
+        let live_stop = StopAfter::new(usize::MAX, reason);
+        let live_pulse = StopOnly::borrowed(&live_stop);
+        let f0 = dec
+            .render_next_frame_owned(Some(&live_pulse))
+            .unwrap()
+            .unwrap();
+        let f1 = dec
+            .render_next_frame_owned(Some(&live_pulse))
+            .unwrap()
+            .unwrap();
+        assert_eq!(f0.frame_index(), 0);
+        assert_eq!(f1.frame_index(), 1);
+        assert_eq!(dec.frame_count(), Some(VISIBLE));
+
+        // Allow preflight + frame-header entry, then trip inside native frame 2 decode.
+        let mid_stop = StopAfter::new(3, reason);
+        let mid_pulse = StopOnly::borrowed(&mid_stop);
+        let err = dec.render_next_frame_owned(Some(&mid_pulse)).unwrap_err();
+        assert_stop(err, reason);
+        assert_eq!(
+            mid_stop.remaining(),
+            0,
+            "borrowed pulse must trip inside native frame 2 work"
+        );
+
+        // Once cancelled mid-frame, the handle is terminally latched even for live retries.
+        assert_stop(dec.render_next_frame_owned(None).unwrap_err(), reason);
+        assert_stop(
+            dec.render_next_frame(Some(&live_pulse)).err().unwrap(),
+            reason,
+        );
+        assert_stop(
+            dec.render_next_frame_to_sink(Some(&live_pulse), &mut NoRows)
+                .unwrap_err(),
+            reason,
+        );
+    }
+}
+
+#[test]
+fn streaming_animation_enforces_max_total_pixels_and_max_animation_ms_upfront() {
+    let data = fixture();
+
+    // `animation_seek_keyframe_then_patches.jxl` is 64x64 with VISIBLE=6 frames (24,576 total px).
+    let mut too_many_pixels = config(HEADERS)
+        .job()
+        .with_limits(ResourceLimits::none().with_max_total_pixels(64 * 64 * u64::from(VISIBLE - 1)))
+        .animation_frame_decoder(Cow::Borrowed(&data), &[])
+        .unwrap();
+    let err = too_many_pixels.render_next_frame_owned(None).unwrap_err();
+    assert_eq!(
+        err.error().category(),
+        ErrorCategory::Resource(ResourceError::Limits(LimitKind::TotalPixels))
+    );
+    assert_eq!(too_many_pixels.frame_count(), None);
+    // Failure is latched on retry.
+    let retry = too_many_pixels
+        .render_next_frame_to_sink(None, &mut NoRows)
+        .unwrap_err();
+    assert_eq!(
+        retry.error().category(),
+        ErrorCategory::Resource(ResourceError::Limits(LimitKind::TotalPixels))
+    );
+
+    // Tight animation duration cap rejects upfront before yielding frame 0.
+    let mut too_long = config(HEADERS)
+        .job()
+        .with_limits(ResourceLimits::none().with_max_animation_ms(1))
+        .animation_frame_decoder(Cow::Borrowed(&data), &[])
+        .unwrap();
+    let err = too_long.render_next_frame_owned(None).unwrap_err();
+    assert_eq!(
+        err.error().category(),
+        ErrorCategory::Resource(ResourceError::Limits(LimitKind::Duration))
+    );
+    assert_eq!(too_long.frame_count(), None);
+}
+
+#[test]
+fn streaming_animation_exact_parity_across_blend_dispose_fixtures_and_start_frame() {
+    use jxl::api::{JxlColorType, JxlDataFormat, JxlOutputBuffer, JxlPixelFormat};
+
+    for (name, max_headers, min_frames) in [
+        ("animation_seek_keyframe_then_patches.jxl", 32u64, 2usize),
+        ("animation_seek_sprite_sheets.jxl", 64u64, 2usize),
+        ("animation_seek_noise_references.jxl", 64u64, 2usize),
+        ("animation_seek_interrupted.jxl", 64u64, 2usize),
+        ("issue772_blendbug.jxl", 64u64, 1usize),
+    ] {
+        let data = read_fixture(name);
+
+        // Native reference decode in RGBA8.
+        let mut input = data.as_slice();
+        let mut native_opts = JxlDecoderOptions::default();
+        native_opts.limits = jxl::api::JxlDecoderLimits::unlimited();
+        let mut native = match JxlDecoder::new(native_opts).process(&mut input).unwrap() {
+            ProcessingResult::Complete { result } => result,
+            ProcessingResult::NeedsMoreInput { .. } => panic!("{name}: truncated header"),
+        };
+        let info = native.basic_info().clone();
+        let (w, h) = info.size;
+        native.set_pixel_format(JxlPixelFormat {
+            color_type: JxlColorType::Rgba,
+            color_data_format: Some(JxlDataFormat::U8 { bit_depth: 8 }),
+            extra_channel_format: vec![None; info.extra_channels.len()],
+        });
+        let mut native_frames: Vec<Vec<u8>> = Vec::new();
+        while native.has_more_frames() {
+            let fi = match native.process(&mut input).unwrap() {
+                ProcessingResult::Complete { result } => result,
+                ProcessingResult::NeedsMoreInput { .. } => panic!("{name}: truncated frame header"),
+            };
+            let mut buf = vec![0u8; w * h * 4];
+            let out = JxlOutputBuffer::new(&mut buf, h, w * 4);
+            native = match fi.process(&mut input, &mut [out]).unwrap() {
+                ProcessingResult::Complete { result } => result,
+                ProcessingResult::NeedsMoreInput { .. } => panic!("{name}: truncated frame pixels"),
+            };
+            native_frames.push(buf);
+        }
+        assert!(
+            native_frames.len() >= min_frames,
+            "{name}: expected at least {min_frames} frame(s), got {}",
+            native_frames.len()
+        );
+
+        let preferred = [zenpixels::PixelFormat::RGBA8_SRGB];
+        let mut owned_dec = config(max_headers)
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&data), &preferred)
+            .unwrap();
+        let mut borrowed_dec = config(max_headers)
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&data), &preferred)
+            .unwrap();
+        let mut sink_dec = config(max_headers)
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&data), &preferred)
+            .unwrap();
+
+        for (idx, expected) in native_frames.iter().enumerate() {
+            let owned = owned_dec.render_next_frame_owned(None).unwrap().unwrap();
+            assert_eq!(owned.frame_index(), idx as u32, "{name} frame {idx}");
+            assert_eq!(
+                owned.pixels().to_contiguous_bytes().unwrap().as_ref(),
+                expected.as_slice(),
+                "{name} owned frame {idx} pixel mismatch"
+            );
+
+            let borrowed = borrowed_dec.render_next_frame(None).unwrap().unwrap();
+            assert_eq!(borrowed.frame_index(), idx as u32, "{name} frame {idx}");
+            assert_eq!(
+                borrowed.pixels().to_contiguous_bytes().unwrap().as_ref(),
+                expected.as_slice(),
+                "{name} borrowed frame {idx} pixel mismatch"
+            );
+
+            let mut sink = CheckingSink::new(w as u32, h as u32, expected.clone());
+            let out_info = sink_dec
+                .render_next_frame_to_sink(None, &mut sink)
+                .unwrap()
+                .unwrap();
+            assert!(sink.finished, "{name} sink frame {idx} not finished");
+            assert_eq!(out_info.frame.unwrap().frame_index, idx as u32);
+        }
+        assert!(owned_dec.render_next_frame_owned(None).unwrap().is_none());
+        assert!(borrowed_dec.render_next_frame(None).unwrap().is_none());
+        assert!(
+            sink_dec
+                .render_next_frame_to_sink(None, &mut NoRows)
+                .unwrap()
+                .is_none()
+        );
+
+        // Verify `start_frame_index` skips early frames in O(1) memory while
+        // preserving exact composited pixels for remaining frames.
+        if native_frames.len() >= 3 {
+            let start = 2u32;
+            let mut skipped_dec = config(max_headers)
+                .job()
+                .with_start_frame_index(start)
+                .animation_frame_decoder(Cow::Borrowed(&data), &preferred)
+                .unwrap();
+            for (idx, expected) in native_frames.iter().enumerate().skip(start as usize) {
+                let frame = skipped_dec.render_next_frame_owned(None).unwrap().unwrap();
+                assert_eq!(frame.frame_index(), idx as u32, "{name} skip frame {idx}");
+                assert_eq!(
+                    frame.pixels().to_contiguous_bytes().unwrap().as_ref(),
+                    expected.as_slice(),
+                    "{name} skip frame {idx} pixel mismatch"
+                );
+            }
+            assert!(skipped_dec.render_next_frame_owned(None).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn streaming_animation_passes_testkit_pulse_checkpoint_sweep() {
+    use zencodec_testkit::pulse::{Case, Limits, check_checkpoints};
+
+    let data = fixture();
+    let mut saw_uninterrupted = false;
+    let conf = check_checkpoints(
+        Limits {
+            checkpoints: 1024,
+            trace_capacity: 16_384,
+        },
+        |pulse| -> Result<(), At<CodecError>> {
+            let mut dec = config(HEADERS)
+                .job()
+                .animation_frame_decoder(Cow::Borrowed(&data), &[])?;
+            let mut count = 0u32;
+            while dec.render_next_frame_owned(Some(pulse))?.is_some() {
+                count += 1;
+            }
+            assert_eq!(count, VISIBLE);
+            Ok(())
+        },
+        |err| match err.error().category() {
+            ErrorCategory::Stopped(reason) => Some(reason),
+            _ => None,
+        },
+        |case, trace| {
+            if case == Case::Uninterrupted {
+                let root = trace.progress.as_ref().expect("progress snapshot");
+                assert!(
+                    root.completed >= u64::from(VISIBLE),
+                    "expected at least {VISIBLE} completed units across streaming animation, got {}",
+                    root.completed
+                );
+                saw_uninterrupted = true;
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        conf.is_ok(),
+        "streaming animation check_checkpoints failed: {conf:?}"
+    );
+    assert!(saw_uninterrupted);
+}

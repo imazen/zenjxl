@@ -15,6 +15,9 @@
 - Reconstruct a `jhgm` gain map in stored coordinates before correcting the
   base orientation. The final byte permutation retains HDR metadata and
   color provenance.
+- `JxlAnimationFrameDecoder` is now `!Sync` (remaining `Send`, matching
+  `JxlIncrementalDecoder`) because it holds a persistent native streaming
+  decoder instead of buffering all frames eagerly.
 
 ### Native streaming decode, opt-in `how-far` progress, and default LCMS
 
@@ -53,6 +56,13 @@
   `validation/collections/Cargo.toml`, and `fuzz/Cargo.toml` to `5d9c78a4`
   (unconditional `#![forbid(unsafe_code)]`, with the `allow-unsafe` feature
   removed).
+- Replaced eager whole-animation `VecDeque<OwnedAnimationFrame>` buffering in
+  `JxlAnimationFrameDecoder` with two-stage O(1)-canvas streaming: a zero-pixel
+  header-only admission scan (`scan_frames_only`) on first render enforces
+  `max_frame_headers`, `max_frames`, `max_total_pixels`, `max_animation_ms`,
+  single-canvas `max_memory`, truncation checks, and trailing EXIF/XMP metadata
+  up front, followed by one-frame-per-call composited streaming decode with
+  borrowed per-call `Pulse` cancellation and frame-level `how-far` progress.
 - Aligned probe ICC cap with structural inventory (`16 MiB`, preserving the
   `64 MiB` parsing budget) and added header-only trailing box scanning for
   one-shot animation decodes so trailing `Exif`, `xml `, `jhgm`, and `hCdR`

@@ -150,3 +150,77 @@ fn exact_encoding_rescales_buffered_frames() {
     }
     assert!(decoder.render_next_frame_owned(None).unwrap().is_none());
 }
+
+#[test]
+fn truncated_animation_never_succeeds_with_a_shortened_sequence() {
+    let pixels = zenpixels::PixelBuf::from_typed::<rgb::Rgb<u8>>(
+        vec![rgb::Rgb::new(100, 50, 200); 16 * 16],
+        16,
+        16,
+        zenpixels::PixelFormat::RGB8_SRGB,
+    )
+    .unwrap();
+    let mut encoder = JxlEncoderConfig::new()
+        .with_fidelity(Fidelity::Lossless)
+        .job()
+        .animation_frame_encoder()
+        .unwrap();
+    for ms in [10u32, 20, 30] {
+        encoder
+            .push_frame(pixels.as_view(), FrameDuration::from_millis(ms), None)
+            .unwrap();
+    }
+    let encoded = encoder.finish(None).unwrap();
+    let mut incomplete_successes = Vec::new();
+    for end in 1..encoded.data().len() {
+        let Ok(mut decoder) = JxlDecoderConfig::new()
+            .job()
+            .animation_frame_decoder(Cow::Borrowed(&encoded.data()[..end]), &[])
+        else {
+            continue;
+        };
+        let mut frames = 0;
+        loop {
+            match decoder.render_next_frame(None) {
+                Ok(Some(_)) => frames += 1,
+                Ok(None) => {
+                    if frames != 3 {
+                        incomplete_successes.push((end, frames));
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(
+        incomplete_successes.is_empty(),
+        "truncation accepted partial animation: {incomplete_successes:?}"
+    );
+}
+
+#[test]
+fn decoder_preserves_native_tick_products_above_u32() {
+    let pixels = vec![100u8; 16 * 16 * 3];
+    let clock = jxl_encoder::AnimationParams {
+        tps_numerator: 1,
+        tps_denominator: 1024,
+        num_loops: 1,
+        ..jxl_encoder::AnimationParams::default()
+    };
+    let frames = [jxl_encoder::AnimationFrame::new(&pixels, u32::MAX)];
+    let bytes = jxl_encoder::LosslessConfig::new()
+        .with_effort(1)
+        .encode_animation(16, 16, jxl_encoder::PixelLayout::Rgb8, &clock, &frames)
+        .unwrap();
+    let mut decoder = JxlDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::none())
+        .animation_frame_decoder(Cow::Owned(bytes), &[])
+        .unwrap();
+    let frame = decoder.render_next_frame(None).unwrap().unwrap();
+    let expected = u64::from(u32::MAX) * 1024;
+    assert!(expected > u64::from(u32::MAX));
+    assert_eq!(frame.duration(), FrameDuration::new(expected, 1).unwrap());
+    assert!(decoder.render_next_frame(None).unwrap().is_none());
+}
