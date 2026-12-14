@@ -13,6 +13,7 @@ use zenpixels::{
 
 use alloc::string::{String, ToString};
 
+use enough::Stop as _;
 use jxl::api::{
     ExtraChannel, GainMapBundle, JxlBitDepth, JxlCodestreamLevel, JxlColorEncoding,
     JxlColorProfile, JxlColorType, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer, JxlPixelFormat,
@@ -313,7 +314,7 @@ impl core::fmt::Debug for CmsProvider {
 
 impl CmsProvider {
     pub(crate) fn apply(&self, options: &mut JxlDecoderOptions) {
-        options.cms = match self {
+        options.set_cms(match self {
             #[cfg(feature = "cms")]
             Self::Default => Some(alloc::boxed::Box::new(jxl::api::Lcms::new())),
             #[cfg(not(feature = "cms"))]
@@ -322,7 +323,7 @@ impl CmsProvider {
             Self::Custom(cms) => Some(alloc::boxed::Box::new(SharedCms(alloc::sync::Arc::clone(
                 cms,
             )))),
-        };
+        });
     }
 
     pub(crate) fn has_cms(&self) -> bool {
@@ -396,32 +397,21 @@ impl HeaderAdmission<'_> {
         known_input_len: Option<u64>,
         step_stop: Option<&dyn enough::Stop>,
     ) -> Result<(), At<JxlError>> {
-        options.limits.max_codestream_level = self.mode.level();
+        let lim = options.limits_mut();
+        lim.set_max_codestream_level(self.mode.level());
         #[cfg(feature = "zencodec")]
         if let CodestreamAdmission::Animation(Some(headers)) = self.mode {
             let headers = headers.get();
-            options.limits.max_frame_headers = Some(
-                options
-                    .limits
-                    .max_frame_headers
-                    .unwrap_or(headers)
-                    .min(headers),
-            );
+            lim.set_max_frame_headers(Some(
+                lim.max_frame_headers().unwrap_or(headers).min(headers),
+            ));
         }
-        if options.limits.max_codestream_level == JxlCodestreamLevel::Level10 {
+        if lim.max_codestream_level() == JxlCodestreamLevel::Level10 {
             let max_pixels = 1 << 28;
-            options.limits.max_pixels = Some(
-                options
-                    .limits
-                    .max_pixels
-                    .unwrap_or(max_pixels)
-                    .min(max_pixels),
-            );
-            options.limits.max_extra_channels =
-                Some(options.limits.max_extra_channels.unwrap_or(4).min(4));
+            lim.set_max_pixels(Some(lim.max_pixels().unwrap_or(max_pixels).min(max_pixels)));
+            lim.set_max_extra_channels(Some(lim.max_extra_channels().unwrap_or(4).min(4)));
             let max_icc = 1 << 22;
-            options.limits.max_icc_size =
-                Some(options.limits.max_icc_size.unwrap_or(max_icc).min(max_icc));
+            lim.set_max_icc_size(Some(lim.max_icc_size().unwrap_or(max_icc).min(max_icc)));
         }
         if let Some(limits) = self.limits {
             if let Some(len) = known_input_len {
@@ -429,15 +419,14 @@ impl HeaderAdmission<'_> {
             }
             if let Some(max) = limits.max_pixels {
                 let max = usize::try_from(max).unwrap_or(usize::MAX);
-                options.limits.max_pixels = Some(options.limits.max_pixels.unwrap_or(max).min(max));
+                lim.set_max_pixels(Some(lim.max_pixels().unwrap_or(max).min(max)));
             }
             if let Some(max) = limits.max_memory_bytes {
-                options.limits.max_memory_bytes =
-                    Some(options.limits.max_memory_bytes.unwrap_or(max).min(max));
+                lim.set_max_memory_bytes(Some(lim.max_memory_bytes().unwrap_or(max).min(max)));
             }
         }
         options
-            .stop
+            .pulse()
             .check()
             .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
         if let Some(stop) = step_stop {
@@ -489,7 +478,7 @@ fn read_native_header_with_stop(
 ) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
     let decoder = JxlDecoder::new(options);
     let result = match step_stop {
-        Some(stop) => decoder.process_with_stop(input, stop),
+        Some(stop) => decoder.process_with_pulse(input, &jxl::api::StopOnly::borrowed(stop)),
         None => decoder.process(input),
     }
     .map_err(|error| error.map_error(map_err))?;
@@ -528,10 +517,10 @@ pub(crate) fn read_header_with_stop(
         return read_native_header_with_stop(input, options, step_stop);
     };
     rule.configure_stream(&mut options, Some(input.len() as u64), step_stop)?;
-    let stop = options.stop.clone();
+    let stop = options.pulse().clone();
     let decoder = if rule.mode.level() == JxlCodestreamLevel::Level10 {
         let original = *input;
-        let max_frame_headers = options.limits.max_frame_headers;
+        let max_frame_headers = options.limits().max_frame_headers();
         let decoder = read_native_header_with_stop(input, options, step_stop)?;
         if decoder.basic_info().animation.is_some() != rule.mode.is_animation() {
             drop(decoder);
@@ -539,7 +528,7 @@ pub(crate) fn read_header_with_stop(
             let mut strict = make_options();
             // Both attempts stop at image-info, before parsing any frame header.
             // Keep the handle's effective header ceiling when tightening conformance.
-            strict.limits.max_frame_headers = max_frame_headers;
+            strict.limits_mut().set_max_frame_headers(max_frame_headers);
             HeaderAdmission {
                 mode: CodestreamAdmission::Still(JxlCodestreamLevel::Level5),
                 ..rule
@@ -1221,10 +1210,10 @@ pub(crate) fn configure_decoder_header(
 }
 
 /// Configure output pixel format and color profile on a low-level
-/// [`jxl::api::JxlDecoderInner`] once its image info is ready.
+/// [`jxl::api::low_level::JxlDecoderInner`] once its image info is ready.
 #[cfg_attr(not(feature = "zencodec"), allow(dead_code))]
 pub(crate) fn configure_inner_header(
-    decoder: &mut jxl::api::JxlDecoderInner,
+    decoder: &mut jxl::api::low_level::JxlDecoderInner,
     preferred: &[PixelFormat],
     limits: Option<&JxlLimits>,
     has_cms: bool,
@@ -1348,18 +1337,19 @@ pub(crate) fn probe_output_with_cms_and_loops(
     cms: &CmsProvider,
 ) -> Result<(JxlInfo, PixelFormat, Option<u32>), At<JxlError>> {
     let make_options = || {
-        let mut options = JxlDecoderOptions::default();
-        options.adjust_orientation = adjust_orientation;
+        let mut options = JxlDecoderOptions::default().with_adjust_orientation(adjust_orientation);
         cms.apply(&mut options);
         // Only header parsing is needed. Bound header and ICC allocations.
         // 16 MiB ICC matches inventory and admits large valid embedded profiles.
-        options.limits.max_icc_size = Some(16 << 20);
-        options.limits.max_memory_bytes = Some(64 << 20);
-        options.limits.max_tree_size = Some(1 << 16);
-        options.limits.max_patches = Some(0);
-        options.limits.max_spline_points = Some(0);
+        options
+            .limits_mut()
+            .set_max_icc_size(Some(16 << 20))
+            .set_max_memory_bytes(Some(64 << 20))
+            .set_max_tree_size(Some(1 << 16))
+            .set_max_patches(Some(0))
+            .set_max_spline_points(Some(0));
         if let Some(stop) = &stop {
-            options.stop = stop.clone();
+            options = options.with_stop(stop.clone());
         }
         options
     };
@@ -1645,38 +1635,39 @@ pub(crate) fn decode_with_still_admission_and_cms(
     cms: &CmsProvider,
 ) -> Result<JxlDecodeOutput, At<JxlError>> {
     let make_options = || {
-        let mut options = JxlDecoderOptions::default();
-        options.adjust_orientation = adjust_orientation;
-        options.reject_progressive = reject_progressive;
+        let mut options = JxlDecoderOptions::default()
+            .with_adjust_orientation(adjust_orientation)
+            .with_reject_progressive(reject_progressive);
         cms.apply(&mut options);
         if let Some(p) = parallel {
-            options.parallel = p;
+            options = options.with_parallel(p);
         }
         if admission.is_none()
             && let Some(lim) = limits
         {
             if let Some(max_px) = lim.max_pixels {
                 // Saturate on 32-bit targets instead of truncating a high limit.
-                options.limits.max_pixels = Some(usize::try_from(max_px).unwrap_or(usize::MAX));
+                options
+                    .limits_mut()
+                    .set_max_pixels(Some(usize::try_from(max_px).unwrap_or(usize::MAX)));
             }
             if let Some(max_mem) = lim.max_memory_bytes {
-                options.limits.max_memory_bytes = Some(max_mem);
+                options.limits_mut().set_max_memory_bytes(Some(max_mem));
             }
         }
         if let Some(stop) = &stop {
-            options.stop = stop.clone();
+            options = options.with_stop(stop.clone());
         }
         options
     };
     // Phase 1: parse header
     let mut input = data;
-    let mut trailing_options = JxlDecoderOptions::default().with_scan_frames_only(true);
-    {
-        let base_opts = make_options();
-        trailing_options.limits = base_opts.limits;
-        trailing_options.stop = base_opts.stop;
-        trailing_options.adjust_orientation = base_opts.adjust_orientation;
-    }
+    let base_opts = make_options();
+    let trailing_options = JxlDecoderOptions::default()
+        .with_scan_frames_only(true)
+        .with_limits(base_opts.limits().clone())
+        .with_pulse(base_opts.pulse().clone())
+        .with_adjust_orientation(base_opts.adjust_orientation());
     let mut decoder = read_header_with_stop(&mut input, make_options, admission, step_stop)?;
     let meta = configure_decoder_header(&mut decoder, preferred, limits, cms.has_cms(), true)?;
 
@@ -1708,7 +1699,7 @@ pub(crate) fn decode_frame_to_storage(
     // Frame info
     let result = match (decode_pulse, step_stop) {
         (Some(p), _) => decoder.process_with_pulse(input, p),
-        (None, Some(s)) => decoder.process_with_stop(input, s),
+        (None, Some(s)) => decoder.process_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
         (None, None) => decoder.process(input),
     }
     .map_err(|e| e.map_error(map_err))?;
@@ -1740,7 +1731,9 @@ pub(crate) fn decode_frame_to_storage(
     let output = JxlOutputBuffer::new(buf.as_bytes_mut(), meta.height as usize, meta.bytes_per_row);
     let result = match (decode_pulse, step_stop) {
         (Some(p), _) => decoder.process_with_pulse(input, &mut [output], p),
-        (None, Some(s)) => decoder.process_with_stop(input, &mut [output], s),
+        (None, Some(s)) => {
+            decoder.process_with_pulse(input, &mut [output], &jxl::api::StopOnly::borrowed(s))
+        }
         (None, None) => decoder.process(input, &mut [output]),
     }
     .map_err(|e| e.map_error(map_err))?;
@@ -1777,7 +1770,7 @@ fn scan_trailing_boxes(
     let mut input = data;
     let decoder = JxlDecoder::<states::Initialized>::new(options);
     let init_res = match step_stop {
-        Some(s) => decoder.process_with_stop(&mut input, s),
+        Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
         None => decoder.process(&mut input),
     }
     .map_err(|e| e.map_error(map_err))?;
@@ -1791,7 +1784,7 @@ fn scan_trailing_boxes(
     };
     while decoder.has_more_frames() {
         let frame_res = match step_stop {
-            Some(s) => decoder.process_with_stop(&mut input, s),
+            Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
             None => decoder.process(&mut input),
         }
         .map_err(|e| e.map_error(map_err))?;
@@ -1801,7 +1794,9 @@ fn scan_trailing_boxes(
             )));
         };
         let skip_res = match step_stop {
-            Some(s) => with_frame.skip_frame_with_stop(&mut input, s),
+            Some(s) => {
+                with_frame.skip_frame_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s))
+            }
             None => with_frame.skip_frame(&mut input),
         }
         .map_err(|e| e.map_error(map_err))?;
@@ -1819,7 +1814,7 @@ fn scan_trailing_boxes(
         decoder.take_hcdr(),
     );
     let drain_res = match step_stop {
-        Some(s) => decoder.process_with_stop(&mut input, s),
+        Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
         None => decoder.process(&mut input),
     }
     .map_err(|e| e.map_error(map_err))?;
@@ -1899,7 +1894,7 @@ pub(crate) fn finish_decoded_frame(
         }
     } else {
         let trailing = match step_stop {
-            Some(s) => final_decoder.process_with_stop(input, s),
+            Some(s) => final_decoder.process_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
             None => final_decoder.process(input),
         };
         match trailing {
@@ -2147,11 +2142,11 @@ mod tests {
         };
         for (native, expected) in [(None, 7), (Some(9), 7), (Some(6), 6), (Some(0), 0)] {
             let mut options = JxlDecoderOptions::default();
-            options.limits.max_frame_headers = native;
+            options.limits_mut().set_max_frame_headers(native);
             rule.configure(&mut options, 0).unwrap();
-            assert_eq!(options.limits.max_frame_headers, Some(expected));
+            assert_eq!(options.limits().max_frame_headers(), Some(expected));
             assert_eq!(
-                options.limits.max_codestream_level,
+                options.limits().max_codestream_level(),
                 JxlCodestreamLevel::Level10
             );
         }

@@ -198,7 +198,7 @@ fn native_partial_retries_and_seek_keep_header_accounting() {
         }
         assert_eq!(decoder.scanned_frames().len(), VISIBLE as usize);
         let target = decoder.scanned_frames()[0].seek_target.unwrap();
-        decoder.try_start_new_frame(target).unwrap();
+        decoder.start_new_frame(target).unwrap();
         let mut replay = &data[target.decode_start_file_offset as usize..];
         let error = advance(decoder, &mut replay, chunk, |d, i| d.process(i))
             .err()
@@ -762,8 +762,8 @@ fn streaming_animation_exact_parity_across_blend_dispose_fixtures_and_start_fram
 
         // Native reference decode in RGBA8.
         let mut input = data.as_slice();
-        let mut native_opts = JxlDecoderOptions::default();
-        native_opts.limits = jxl::api::JxlDecoderLimits::unlimited();
+        let native_opts =
+            JxlDecoderOptions::default().with_limits(jxl::api::JxlDecoderLimits::unlimited());
         let mut native = match JxlDecoder::new(native_opts).process(&mut input).unwrap() {
             ProcessingResult::Complete { result } => result,
             ProcessingResult::NeedsMoreInput { .. } => panic!("{name}: truncated header"),

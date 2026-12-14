@@ -120,8 +120,10 @@ fn scan(
     use jxl::api::{ErrorClass, JxlDecoder, JxlDecoderOptions, ProcessingResult, states};
 
     let mut options = JxlDecoderOptions::default().with_scan_frames_only(true);
-    options.limits.max_icc_size = Some(16 << 20);
-    options.limits.max_memory_bytes = Some(max_memory.unwrap_or(DEFAULT_SCAN_MEMORY));
+    options
+        .limits_mut()
+        .set_max_icc_size(Some(16 << 20))
+        .set_max_memory_bytes(Some(max_memory.unwrap_or(DEFAULT_SCAN_MEMORY)));
     let mut input: &[u8] = data;
     let fail = |what: &str, kind: ErrorClass, msg: String| -> Result<ScanOut, WalkError> {
         // Only a refused memory budget is a resource error of the caller's

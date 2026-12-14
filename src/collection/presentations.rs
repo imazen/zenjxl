@@ -67,7 +67,9 @@ fn options() -> JxlDecoderOptions {
 
 pub(super) fn controlled_options(control: &Control, limits: Limits) -> JxlDecoderOptions {
     let mut options = options();
-    options.limits.max_frame_headers = Some(limits.frame_headers);
+    options
+        .limits_mut()
+        .set_max_frame_headers(Some(limits.frame_headers));
     options.with_stop(control.token())
 }
 
@@ -315,7 +317,7 @@ impl<'a> JxlItems<'a> {
             .ok_or_else(|| Error::other("native source has no direct seek target"))?;
         let (mut decoder, _) = pixel_decoder(self.data, native_options)?;
         self.control.check()?;
-        decoder.try_start_new_frame(target)?;
+        decoder.start_new_frame(target)?;
         let start = usize::try_from(target.decode_start_file_offset)?;
         let input = self
             .data

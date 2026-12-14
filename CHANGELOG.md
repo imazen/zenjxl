@@ -18,6 +18,10 @@
 - `JxlAnimationFrameDecoder` is now `!Sync` (remaining `Send`, matching
   `JxlIncrementalDecoder`) because it holds a persistent native streaming
   decoder instead of buffering all frames eagerly.
+- Updated `zenjxl-decoder` to `0.5.0`: migrated `StreamSliceInput` to the
+  `no_std`-native `JxlBitstreamInput` signature, switched incremental batching
+  to `StreamingMode`, imported `JxlDecoderInner` from `api::low_level`, and
+  unified per-step cancellation/progress onto `*_with_pulse` (`StopOnly::borrowed`).
 
 ### Native streaming decode, opt-in `how-far` progress, and default LCMS
 
