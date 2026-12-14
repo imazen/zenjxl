@@ -84,3 +84,93 @@ fn a_jpeg_exif_prefix_is_not_boxed() {
     let exif = out.metadata().exif.expect("EXIF kept");
     assert_eq!(&exif[..], &tiff[..], "the box holds the TIFF stream");
 }
+
+/// Regression test for #29: lossless encode of Display P3 (and BT.2100 PQ/HLG)
+/// must advertise exact native descriptors so negotiators do not gamut-convert
+/// to sRGB, and must round-trip code values bit-identically with P3 CICP.
+#[test]
+fn lossless_display_p3_and_hdr_descriptors_are_advertised_and_bit_exact() {
+    let supported = JxlEncoderConfig::supported_pixel_formats();
+    let p3_rgb8 = PixelFormat::RGB8_SRGB
+        .with_primaries(zenpixels::Primaries::DisplayP3)
+        .unwrap();
+    let p3_rgba8 = PixelFormat::RGBA8_SRGB
+        .with_primaries(zenpixels::Primaries::DisplayP3)
+        .unwrap();
+    let p3_rgb16 = PixelFormat::RGB16_SRGB
+        .with_primaries(zenpixels::Primaries::DisplayP3)
+        .unwrap();
+    let p3_rgbf32 = PixelFormat::RGBF32_LINEAR
+        .with_primaries(zenpixels::Primaries::DisplayP3)
+        .unwrap();
+
+    for desc in [
+        &p3_rgb8,
+        &p3_rgba8,
+        &p3_rgb16,
+        &p3_rgbf32,
+        &PixelFormat::RGB16_BT2100_PQ,
+        &PixelFormat::RGB16_BT2100_HLG_SCENE,
+    ] {
+        assert!(
+            supported.contains(desc),
+            "JxlEncoderConfig::supported_pixel_formats() missing {desc:?}"
+        );
+        let negotiated = zenpixels_convert::Negotiate::select(
+            desc,
+            supported,
+            &zenpixels_convert::ConvertPolicy::default(),
+        )
+        .expect("negotiator must match native JXL descriptor");
+        assert_eq!(
+            negotiated.format(),
+            desc,
+            "negotiator must select {desc:?} verbatim without gamut conversion"
+        );
+    }
+
+    // Saturated Display P3 primaries (outside sRGB gamut) must round-trip
+    // bit-identically under lossless encode with CICP (12, 13, 0, true).
+    let (w, h) = (4u32, 4u32);
+    let mut rgb8 = Vec::with_capacity((w * h * 3) as usize);
+    for i in 0..(w * h) {
+        let px = match i % 4 {
+            0 => [255u8, 0, 0],
+            1 => [0, 255, 0],
+            2 => [0, 0, 255],
+            _ => [240, 128, 32],
+        };
+        rgb8.extend_from_slice(&px);
+    }
+    let view = PixelView::new(&rgb8, w, h, (w * 3) as usize, &p3_rgb8).unwrap();
+    let encoded = JxlEncoderConfig::new()
+        .with_fidelity(Fidelity::Lossless)
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(view)
+        .unwrap()
+        .into_vec();
+
+    let decoded = decode(&encoded);
+    let cicp = decoded
+        .info()
+        .source_color
+        .cicp
+        .expect("Display P3 CICP must be signalled");
+    assert_eq!(
+        (
+            cicp.color_primaries,
+            cicp.transfer_characteristics,
+            cicp.matrix_coefficients,
+            cicp.full_range,
+        ),
+        (12, 13, 0, true)
+    );
+    let got_bytes = decoded.pixels().to_contiguous_bytes().unwrap();
+    assert_eq!(
+        &got_bytes[..],
+        &rgb8[..],
+        "lossless Display P3 RGB8 pixels must round-trip bit-identically"
+    );
+}
