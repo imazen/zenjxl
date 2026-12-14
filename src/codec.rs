@@ -164,10 +164,33 @@ mod encoding {
         .with_stop(true)
         .with_threads_supported_range(1, u16::MAX);
 
+    /// Helper to construct a const [`PixelFormat`] for an RGB/RGBA/BGRA/RGBX/BGRX
+    /// layout with explicit JXL-native primaries and transfer function.
+    const fn rgb_format(
+        sample: SampleType,
+        order: ChannelOrder,
+        primaries: zenpixels::Primaries,
+        transfer: Transfer,
+        alpha: zenpixels::AlphaMode,
+    ) -> PixelFormat {
+        PixelFormat::new_const(
+            SampleLayout::new(sample, order),
+            ColorSpace::rgb(
+                primaries,
+                transfer,
+                zenpixels::SignalRange::Full,
+                alpha,
+                None,
+            ),
+        )
+    }
+
     /// Supported pixel descriptors for encoding.
     ///
-    /// jxl-encoder supports U8/U16/F32 × RGB/RGBA/Gray/GrayAlpha + BGRA8.
-    /// F32 layouts are linear-light (jxl-encoder assumes linear for float input).
+    /// jxl-encoder supports U8/U16/F32 × RGB/RGBA/Gray/GrayAlpha + BGRA8/RGBX8/BGRX8
+    /// and signals sRGB, Display P3, and BT.2020/BT.2100 (sRGB/Linear/PQ/HLG)
+    /// directly via JXL's native codestream `ColorEncoding` enums without gamut
+    /// conversion (avoiding lossy P3→sRGB conversion during lossless encode, #29).
     static JXL_ENCODE_DESCRIPTORS: &[PixelFormat] = &[
         // 8-bit sRGB
         PixelFormat::RGB8_SRGB,
@@ -177,6 +200,57 @@ mod encoding {
         PixelFormat::BGRX8_SRGB,
         PixelFormat::GRAY8_SRGB,
         PixelFormat::GRAYA8_SRGB,
+        // 8-bit Display P3 (sRGB transfer)
+        rgb_format(
+            SampleType::U8,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::U8,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::Straight,
+        ),
+        rgb_format(
+            SampleType::U8,
+            ChannelOrder::Bgra,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::Straight,
+        ),
+        rgb_format(
+            SampleType::U8,
+            ChannelOrder::Rgbx,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::Undefined,
+        ),
+        rgb_format(
+            SampleType::U8,
+            ChannelOrder::Bgrx,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::Undefined,
+        ),
+        // 8-bit BT.2020 (sRGB transfer)
+        rgb_format(
+            SampleType::U8,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::U8,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::Straight,
+        ),
         // 16-bit sRGB
         PixelFormat::RGB16_SRGB,
         PixelFormat::RGBA16_SRGB,
@@ -188,9 +262,111 @@ mod encoding {
             ),
             GRAY_SRGB_ALPHA,
         ),
-        // f32 linear
+        // 16-bit Display P3 (sRGB, PQ, HLG)
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::Straight,
+        ),
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Pq,
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Pq,
+            zenpixels::AlphaMode::Straight,
+        ),
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Hlg(zenpixels::HlgMode::Scene),
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Hlg(zenpixels::HlgMode::Scene),
+            zenpixels::AlphaMode::Straight,
+        ),
+        // 16-bit BT.2020 / BT.2100 (sRGB, PQ, HLG)
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Srgb,
+            zenpixels::AlphaMode::Straight,
+        ),
+        PixelFormat::RGB16_BT2100_PQ,
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Pq,
+            zenpixels::AlphaMode::Straight,
+        ),
+        PixelFormat::RGB16_BT2100_HLG_SCENE,
+        rgb_format(
+            SampleType::U16,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Hlg(zenpixels::HlgMode::Scene),
+            zenpixels::AlphaMode::Straight,
+        ),
+        // f32 linear (sRGB, Display P3, BT.2020)
         PixelFormat::RGBF32_LINEAR,
         PixelFormat::RGBAF32_LINEAR,
+        rgb_format(
+            SampleType::F32,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Linear,
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::F32,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::DisplayP3,
+            Transfer::Linear,
+            zenpixels::AlphaMode::Straight,
+        ),
+        rgb_format(
+            SampleType::F32,
+            ChannelOrder::Rgb,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Linear,
+            zenpixels::AlphaMode::None,
+        ),
+        rgb_format(
+            SampleType::F32,
+            ChannelOrder::Rgba,
+            zenpixels::Primaries::Bt2020,
+            Transfer::Linear,
+            zenpixels::AlphaMode::Straight,
+        ),
         PixelFormat::GRAYF32_LINEAR,
         zenpixels::PixelFormat::new_const(
             zenpixels::SampleLayout::new(
