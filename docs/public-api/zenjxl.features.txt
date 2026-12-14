@@ -142,7 +142,7 @@ jpeg_lossy::QualityTarget: Clone, Copy, Debug
 ## auto traits
 
 9 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-JxlAnimationFrameDecoder: !RefUnwindSafe !UnwindSafe
+JxlAnimationFrameDecoder: !RefUnwindSafe !Sync !UnwindSafe
 JxlAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
 JxlDecodeJob: !RefUnwindSafe !UnwindSafe
 JxlDecoder<'a>: !RefUnwindSafe !UnwindSafe
