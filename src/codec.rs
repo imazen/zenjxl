@@ -3731,15 +3731,15 @@ pub(crate) mod decoding {
                     };
                     let cms = self.cms.clone();
                     let make_options = || {
-                        let mut options = JxlDecoderOptions::default();
-                        options.adjust_orientation = adjust_orientation;
-                        options.reject_progressive = reject_progressive;
+                        let mut options = JxlDecoderOptions::default()
+                            .with_adjust_orientation(adjust_orientation)
+                            .with_reject_progressive(reject_progressive);
                         cms.apply(&mut options);
                         if let Some(p) = parallel {
-                            options.parallel = p;
+                            options = options.with_parallel(p);
                         }
                         if let Some(stop) = &stop_arc {
-                            options.stop = stop.clone();
+                            options = options.with_stop(stop.clone());
                         }
                         options
                     };
@@ -3930,7 +3930,8 @@ pub(crate) mod decoding {
                      -> Result<OutputInfo, At<JxlError>> {
                         // Drain trailing boxes so stop/limit errors surface consistently.
                         let trailing = match finalize_stop {
-                            Some(s) => final_decoder.process_with_stop(input, s),
+                            Some(s) => final_decoder
+                                .process_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
                             None => final_decoder.process(input),
                         };
                         match trailing {
@@ -4064,7 +4065,7 @@ pub(crate) mod decoding {
         }
 
         /// Native incremental (sans-I/O) decode backed directly by
-        /// [`jxl::api::JxlDecoderInner`].
+        /// [`jxl::api::low_level::JxlDecoderInner`].
         fn dyn_incremental_decoder(
             self,
             preferred: &[PixelFormat],
@@ -4270,12 +4271,12 @@ pub(crate) mod decoding {
                 use zencodec::how_far::{Complete, PhaseSpec, Report, Stages, Total};
                 let cms = &self.cms;
                 let make_options = || {
-                    let mut options = JxlDecoderOptions::default();
-                    options.adjust_orientation = adjust_orientation && !reconstruct_in_stored_order;
-                    options.reject_progressive = reject_progressive;
+                    let mut options = JxlDecoderOptions::default()
+                        .with_adjust_orientation(adjust_orientation && !reconstruct_in_stored_order)
+                        .with_reject_progressive(reject_progressive);
                     cms.apply(&mut options);
                     if let Some(p) = parallel {
-                        options.parallel = p;
+                        options = options.with_parallel(p);
                     }
                     options
                 };
@@ -4325,14 +4326,12 @@ pub(crate) mod decoding {
                     stages
                         .begin(finalize_k)
                         .complete_with_classified(is_jxl_stop, |stage| {
-                            let mut trailing_options =
-                                jxl::api::JxlDecoderOptions::default().with_scan_frames_only(true);
-                            {
-                                let base_opts = make_options();
-                                trailing_options.limits = base_opts.limits;
-                                trailing_options.stop = base_opts.stop;
-                                trailing_options.adjust_orientation = base_opts.adjust_orientation;
-                            }
+                            let base_opts = make_options();
+                            let trailing_options = jxl::api::JxlDecoderOptions::default()
+                                .with_scan_frames_only(true)
+                                .with_limits(base_opts.limits().clone())
+                                .with_pulse(base_opts.pulse().clone())
+                                .with_adjust_orientation(base_opts.adjust_orientation());
                             let result = finish_decoded_frame(
                                 final_decoder,
                                 &mut input,
@@ -4503,12 +4502,12 @@ pub(crate) mod decoding {
             let cms = self.cms.clone();
 
             let make_options = || {
-                let mut options = JxlDecoderOptions::default();
-                options.adjust_orientation = adjust_orientation;
-                options.reject_progressive = !self.policy.resolve_progressive(true);
+                let mut options = JxlDecoderOptions::default()
+                    .with_adjust_orientation(adjust_orientation)
+                    .with_reject_progressive(!self.policy.resolve_progressive(true));
                 cms.apply(&mut options);
                 if let Some(parallel) = policy_to_parallel(&self.limits) {
-                    options.parallel = parallel;
+                    options = options.with_parallel(parallel);
                 }
                 options
             };
@@ -4588,8 +4587,8 @@ pub(crate) mod decoding {
                     })?;
                 }
 
-                let result = match active_stop {
-                    Some(stop) => scan_decoder.process_with_stop(&mut scan_input, stop),
+                let result = match active_pulse {
+                    Some(p) => scan_decoder.process_with_pulse(&mut scan_input, p),
                     None => scan_decoder.process(&mut scan_input),
                 }
                 .map_err(|e| e.map_error(map_err))?;
@@ -4636,8 +4635,8 @@ pub(crate) mod decoding {
                 };
                 durations.push(duration);
 
-                let skip_result = match active_stop {
-                    Some(stop) => scan_fi.skip_frame_with_stop(&mut scan_input, stop),
+                let skip_result = match active_pulse {
+                    Some(p) => scan_fi.skip_frame_with_pulse(&mut scan_input, p),
                     None => scan_fi.skip_frame(&mut scan_input),
                 }
                 .map_err(|e| e.map_error(map_err))?;
@@ -4667,8 +4666,8 @@ pub(crate) mod decoding {
                     xmp = d.take_xmp().or(xmp.take());
                 }};
             }
-            let trailing = match active_stop {
-                Some(stop) => scan_decoder.process_with_stop(&mut scan_input, stop),
+            let trailing = match active_pulse {
+                Some(p) => scan_decoder.process_with_pulse(&mut scan_input, p),
                 None => scan_decoder.process(&mut scan_input),
             };
             match trailing {

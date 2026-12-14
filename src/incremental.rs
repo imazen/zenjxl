@@ -1,5 +1,5 @@
 //! Native incremental (sans-I/O) JPEG XL decoder backed directly by
-//! [`jxl::api::JxlDecoderInner`].
+//! [`jxl::api::low_level::JxlDecoderInner`].
 //!
 //! Shares admission rules, format selection, color management, orientation
 //! handling, metadata policy, container box parsing (`Exif`, `xml `, `brob`,
@@ -15,12 +15,11 @@ use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use std::io::IoSliceMut;
 
 use enough::Stop;
 use jxl::api::{
-    GainMapBundle, JxlBitstreamInput, JxlCodestreamLevel, JxlDecoderInner, JxlDecoderOptions,
-    JxlOutputBuffer, ProcessingResult,
+    GainMapBundle, JxlBitstreamInput, JxlCodestreamLevel, JxlDecoderOptions, JxlOutputBuffer,
+    ProcessingResult, StreamingMode, low_level::JxlDecoderInner,
 };
 use zencodec::decode::{
     BatchMeta, DecodeDetails, DecodePolicy, DecodeRowSink, Event, IncrementalDecode, Input,
@@ -46,7 +45,7 @@ use crate::error::JxlError;
 type At<E> = whereat::At<E>;
 
 /// Adapter exposing a caller-offered input slice (plus optional Level 10 ->
-/// Level 5 header replay tail) to [`jxl::api::JxlDecoderInner`] with explicit
+/// Level 5 header replay tail) to [`jxl::api::low_level::JxlDecoderInner`] with explicit
 /// EOF signaling.
 struct StreamSliceInput<'a> {
     prefix: &'a [u8],
@@ -81,11 +80,11 @@ impl JxlBitstreamInput for StreamSliceInput<'_> {
         self.eof
     }
 
-    fn available_bytes(&mut self) -> Result<usize, std::io::Error> {
+    fn available_bytes(&mut self) -> jxl::api::Result<usize> {
         Ok((self.prefix.len() - self.prefix_pos).saturating_add(self.slice.len() - self.slice_pos))
     }
 
-    fn read(&mut self, bufs: &mut [IoSliceMut]) -> Result<usize, std::io::Error> {
+    fn read(&mut self, bufs: &mut [&mut [u8]]) -> jxl::api::Result<usize> {
         let mut total = 0;
         for buf in bufs {
             let mut dst: &mut [u8] = buf;
@@ -111,7 +110,7 @@ impl JxlBitstreamInput for StreamSliceInput<'_> {
         Ok(total)
     }
 
-    fn skip(&mut self, mut bytes: usize) -> Result<usize, std::io::Error> {
+    fn skip(&mut self, mut bytes: usize) -> jxl::api::Result<usize> {
         let mut skipped = 0;
         if bytes > 0 && self.prefix_pos < self.prefix.len() {
             let n = bytes.min(self.prefix.len() - self.prefix_pos);
@@ -357,12 +356,12 @@ impl JxlIncrementalDecoder {
         known_len: Option<u64>,
         step_stop: Option<&dyn Stop>,
     ) -> Result<JxlDecoderOptions, At<JxlError>> {
-        let mut options = JxlDecoderOptions::default();
-        options.adjust_orientation = self.adjust_orientation && !self.reconstruct_in_stored_order;
-        options.reject_progressive = self.reject_progressive;
+        let mut options = JxlDecoderOptions::default()
+            .with_adjust_orientation(self.adjust_orientation && !self.reconstruct_in_stored_order)
+            .with_reject_progressive(self.reject_progressive);
         self.cms.apply(&mut options);
         if let Some(p) = self.parallel {
-            options.parallel = p;
+            options = options.with_parallel(p);
         }
         let admission = HeaderAdmission {
             mode: CodestreamAdmission::Still(level),
@@ -456,10 +455,10 @@ impl JxlIncrementalDecoder {
         match (retained, step) {
             (Some(ret), Some(p)) => {
                 let combined = zencodec::how_far::WithStop::borrowed(p, ret);
-                core.flush_pixels_with_stop(buffers, &combined)
+                core.flush_pixels_with_pulse(buffers, &combined)
             }
-            (Some(ret), None) => core.flush_pixels_with_stop(buffers, ret),
-            (None, Some(p)) => core.flush_pixels_with_stop(buffers, p),
+            (Some(ret), None) => core.flush_pixels_with_pulse(buffers, ret),
+            (None, Some(p)) => core.flush_pixels_with_pulse(buffers, p),
             (None, None) => core.flush_pixels(buffers),
         }
     }
@@ -986,7 +985,11 @@ impl JxlIncrementalDecoder {
             // When intermediate previews are not requested, batch single-pass
             // multi-group HF sections for parallel decode/render instead of
             // locking the frame to the sequential incremental renderer.
-            core.set_parallel_streaming_batches(!self.accepts_provisional);
+            core.set_streaming_mode(if self.accepts_provisional {
+                StreamingMode::Incremental
+            } else {
+                StreamingMode::ParallelBatches
+            });
             let r = Self::process_core(
                 core,
                 &mut stream,
