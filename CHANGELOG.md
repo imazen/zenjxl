@@ -26,15 +26,13 @@
 ### Native streaming decode, opt-in `how-far` progress, and default LCMS
 
 - Replaced `WholeFileIncremental` with a native sans-I/O `JxlIncrementalDecoder`
-  backed directly by `zenjxl-decoder` (`e2cb1948`), sharing format negotiation,
+  backed directly by `zenjxl-decoder`, sharing format negotiation,
   orientation, metadata, gain-map reconstruction, and resource admission across
   `decode`, `push_decoder`, and incremental delivery. Compatible layouts write
   directly into caller/sink storage without a redundant whole-output copy;
   container F32 HDR/gain-map decodes defer final sample clamping until trailing
   `hCdR`/`jhgm` boxes resolve. Pull-based `StreamingDecode` remains unsupported
-  (advertises `false`, returns typed `RowLevelDecode`), and composited
-  animation decoding continues to decode frames eagerly on first render to
-  preserve atomic admission and frame-count contracts.
+  (advertises `false`, returns typed `RowLevelDecode`).
 - Enabled opt-in batched parallel streaming (`parallel_streaming_batches`) when
   the sink declines intermediate previews for eligible multi-group single-pass
   frames once their dependencies arrive, eliminating 1-thread incremental
@@ -81,6 +79,10 @@
   one-shot animation decodes so trailing `Exif`, `xml `, `jhgm`, and `hCdR`
   metadata match `AnimationFrameDecoder` and structural inventory while
   preserving the first frame when later frames are incomplete.
+- **Debloat & modularity:** removed unused `linear-srgb` from `[dependencies]`,
+  gated `imgref` behind `jpeg-lossy` and `__expert` (and `[dev-dependencies]`),
+  gated `zencodec`-only decode helpers cleanly, and split oversized `codec.rs`,
+  `sweep.rs`, and `decode.rs` into focused submodules (`< 2,000` lines per file).
 
 ### Earlier changes
 
