@@ -1369,7 +1369,124 @@ pub(crate) fn probe_output_with_cms_and_loops(
     let meta = configure_decoder_header(&mut decoder, &[], None, cms.has_cms(), false)?;
     let spec = meta.spec.clone();
     let hdr = hdr_metadata(data, meta.intensity_target);
-    Ok((meta.into_jxl_info(hdr, None, None), spec, loop_count))
+    let (exif, xmp) = probe_container_metadata(data, &mut decoder, make_options)?;
+    Ok((meta.into_jxl_info(hdr, exif, xmp), spec, loop_count))
+}
+
+/// Same 16 MiB ceiling used by `zenjxl-decoder` for raw and `brob` metadata boxes.
+const MAX_PROBE_METADATA_BOX: usize = 16 * 1024 * 1024;
+
+/// Walk top-level ISOBMFF boxes after the first codestream box (`jxlc`/`jxlp`)
+/// without decoding pixels or scanning codestream payloads.
+///
+/// Returns `(trailing_exif, trailing_xmp, has_trailing_brob)` using last-box-wins
+/// precedence matching `decode()`.
+fn scan_trailing_raw_metadata_boxes(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
+    let Some(mut boxes) = data.strip_prefix(b"\0\0\0\x0cJXL \r\n\x87\n") else {
+        return (None, None, false);
+    };
+    let mut seen_codestream = false;
+    let mut exif = None;
+    let mut xmp = None;
+    let mut has_trailing_brob = false;
+
+    while let Some((head, _)) = boxes.split_first_chunk::<8>() {
+        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let box_type = [head[4], head[5], head[6], head[7]];
+        let (len, header) = match size {
+            0 => (boxes.len(), 8),
+            1 => {
+                let Some(extended) = boxes.get(8..).and_then(|rest| rest.first_chunk::<8>()) else {
+                    break;
+                };
+                let Ok(len) = usize::try_from(u64::from_be_bytes(*extended)) else {
+                    break;
+                };
+                (len, 16)
+            }
+            n => (n as usize, 8),
+        };
+        if len < header {
+            break;
+        }
+        let Some(payload) = boxes.get(header..len) else {
+            break;
+        };
+        if matches!(&box_type, b"jxlc" | b"jxlp") {
+            seen_codestream = true;
+        } else if seen_codestream {
+            match &box_type {
+                // Match `zenjxl-decoder`'s `strip_exif_offset`: drop the 4-byte
+                // ISO 18181-2 TIFF-header offset prefix.
+                b"Exif" if payload.len() >= 4 && payload.len() <= MAX_PROBE_METADATA_BOX => {
+                    exif = Some(payload[4..].to_vec());
+                }
+                b"xml " if payload.len() <= MAX_PROBE_METADATA_BOX => {
+                    xmp = Some(payload.to_vec());
+                }
+                b"brob"
+                    if payload.len() >= 4
+                        && payload.len() <= MAX_PROBE_METADATA_BOX
+                        && matches!(&payload[..4], b"Exif" | b"xml ") =>
+                {
+                    has_trailing_brob = true;
+                }
+                _ => {}
+            }
+        }
+        let Some(rest) = boxes.get(len..) else {
+            break;
+        };
+        boxes = rest;
+    }
+
+    (exif, xmp, has_trailing_brob)
+}
+
+/// Extract container EXIF and XMP metadata during [`probe`] without decoding pixels.
+///
+/// Leading boxes (including leading `brob`-compressed boxes) were already parsed
+/// by `read_header`. Trailing uncompressed `Exif`/`xml ` boxes are extracted via
+/// an O(boxes) top-level box walk; trailing `brob(Exif|xml )` falls back to the
+/// zero-pixel `scan_frames_only` pass so decompression and last-box precedence
+/// match `decode()`.
+#[allow(clippy::type_complexity)]
+fn probe_container_metadata(
+    data: &[u8],
+    decoder: &mut JxlDecoder<WithImageInfo>,
+    make_options: impl Fn() -> JxlDecoderOptions,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), At<JxlError>> {
+    let mut exif = decoder.take_exif();
+    let mut xmp = decoder.take_xmp();
+    let (trailing_exif, trailing_xmp, has_trailing_brob) = scan_trailing_raw_metadata_boxes(data);
+    if has_trailing_brob {
+        let trailing_opts = make_options().with_scan_frames_only(true);
+        match scan_trailing_boxes(data, trailing_opts, None) {
+            Ok((_, ex, xm, _)) => {
+                exif = ex.or(exif);
+                xmp = xm.or(xmp);
+            }
+            // Preserve valid header probe if trailing framing is incomplete or
+            // malformed; still propagate cancellation and resource limits.
+            Err(error) if matches!(error.error(), JxlError::UnexpectedEof(_)) => {}
+            Err(error)
+                if matches!(error.error(), JxlError::Decode(inner)
+                if matches!(
+                    inner.kind(),
+                    jxl::api::ErrorClass::InvalidBitstream
+                        | jxl::api::ErrorClass::Unsupported
+                )) => {}
+            Err(error) => return Err(error),
+        }
+    } else {
+        if let Some(ex) = trailing_exif {
+            exif = Some(ex);
+        }
+        if let Some(xm) = trailing_xmp {
+            xmp = Some(xm);
+        }
+    }
+    Ok((exif, xmp))
 }
 
 /// Decode JXL to pixels.
