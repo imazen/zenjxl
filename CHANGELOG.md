@@ -62,7 +62,16 @@
   `max_frame_headers`, `max_frames`, `max_total_pixels`, `max_animation_ms`,
   single-canvas `max_memory`, truncation checks, and trailing EXIF/XMP metadata
   up front, followed by one-frame-per-call composited streaming decode with
-  borrowed per-call `Pulse` cancellation and frame-level `how-far` progress.
+  borrowed per-call `Pulse` cancellation, `loop_count()` at open, and
+  frame-level `how-far` progress.
+- Unified `JxlAnimationFrameEncoder` onto `JxlEncoder` and `jxl-encoder`'s
+  native `EncodeRequest::encode_animation`: supports exact rational clocks
+  (`tps_numerator` `1..=2^30`, `tps_denominator` `1..=1024`), full color/ICC/
+  HDR (`hCdR`/intensity target)/EXIF/XMP metadata forwarding, F32 PQ/HLG/BT.709
+  transfer layouts, atomic cumulative admission (`max_frames`,
+  `max_total_pixels`, `max_animation_ms`, `max_memory`, `max_output_bytes`, and
+  remaining-budget subtraction), and combined retained/borrowed `Pulse`
+  cancellation reaching inside native animation encoding.
 - Aligned probe ICC cap with structural inventory (`16 MiB`, preserving the
   `64 MiB` parsing budget) and added header-only trailing box scanning for
   one-shot animation decodes so trailing `Exif`, `xml `, `jhgm`, and `hCdR`

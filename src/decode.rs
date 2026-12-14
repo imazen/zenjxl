@@ -1335,6 +1335,18 @@ pub(crate) fn probe_output_with_cms(
     stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
     cms: &CmsProvider,
 ) -> Result<(JxlInfo, PixelFormat), At<JxlError>> {
+    let (info, spec, _) =
+        probe_output_with_cms_and_loops(data, adjust_orientation, admission, stop, cms)?;
+    Ok((info, spec))
+}
+
+pub(crate) fn probe_output_with_cms_and_loops(
+    data: &[u8],
+    adjust_orientation: bool,
+    admission: Option<HeaderAdmission<'_>>,
+    stop: Option<alloc::sync::Arc<dyn enough::Stop>>,
+    cms: &CmsProvider,
+) -> Result<(JxlInfo, PixelFormat, Option<u32>), At<JxlError>> {
     let make_options = || {
         let mut options = JxlDecoderOptions::default();
         options.adjust_orientation = adjust_orientation;
@@ -1353,10 +1365,11 @@ pub(crate) fn probe_output_with_cms(
     };
     let mut input = data;
     let mut decoder = read_header(&mut input, make_options, admission)?;
+    let loop_count = decoder.basic_info().animation.as_ref().map(|a| a.num_loops);
     let meta = configure_decoder_header(&mut decoder, &[], None, cms.has_cms(), false)?;
     let spec = meta.spec.clone();
     let hdr = hdr_metadata(data, meta.intensity_target);
-    Ok((meta.into_jxl_info(hdr, None, None), spec))
+    Ok((meta.into_jxl_info(hdr, None, None), spec, loop_count))
 }
 
 /// Decode JXL to pixels.
