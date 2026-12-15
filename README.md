@@ -22,9 +22,9 @@ zenjxl-decoder is Imazen's fork of [jxl-rs](https://github.com/libjxl/jxl-rs) wi
 `#![forbid(unsafe_code)]`, `no_std + alloc`, edition 2024.
 
 <!-- crates.io:skip-start -->
-The [design proposal](docs/DESIGN.md) walks through a strided lossless
-round trip and explains how jobs should handle resource limits, progress
-and early completion.
+The [design plan](docs/DESIGN.md) describes which crate owns each
+operation, how existing callers stay compatible and how to round-trip
+strided pixels through the paired codecs.
 <!-- crates.io:skip-end -->
 ## Install
 

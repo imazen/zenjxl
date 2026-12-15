@@ -1,13 +1,44 @@
-# zenjxl design proposal
+# Two native JPEG XL codecs and a thin zenjxl facade
 
-A caller should be able to ask for a JPEG XL image that preserves the
-required samples and color, fits a memory limit, and spends any spare time
-making the file smaller. They should be able to find out what the encoder
-chose and why it stopped.
+Use `zenjxl` for a tested combination of encoder and decoder versions,
+common defaults and a short import path. Each native crate should be
+usable on its own, including its optional `zencodec` implementation.
+This document describes the migration. The [feature table](../README.md#feature-flags)
+describes the current build.
 
-Keep the native codecs. Redesign how the wrapper takes a request, plans
-work and reports its outcome. This proposal describes a migration. The
-[feature table](../README.md#feature-flags) describes the current build.
+## Ownership
+
+| Crate | Responsibility |
+| --- | --- |
+| `jxl-encoder` | Native settings, encode jobs, operating points, estimates, analysis, lossless trials, adaptive RDO, closed-loop quality and size targeting, JPEG recompression and encode progress |
+| `zenjxl-decoder` | Probe, container inventory, decode admission and estimates, incremental input, composited animation, color, orientation, gain-map reconstruction and decode progress |
+| `zenjxl` | Select compatible versions and features, re-export native APIs, preserve established convenience calls and translate errors or types where stability requires it |
+
+A search that decodes its own candidates still belongs to the encoder.
+It knows which transforms can be reused, how to score candidates and
+when to stop. An optional decoder dependency or a caller-supplied
+evaluator can provide reconstruction. Keep ordinary encoding independent
+of the decoder. Neither native crate should depend on the facade.
+
+Keep metadata rewriting beside the container parser. Extract a small
+shared container crate only if both native crates need it independently.
+Keep benchmark grids, string identifiers and calibration experiments in
+tooling. Runtime policy should use typed native settings.
+
+### Compatibility contract
+
+Direct re-exports preserve type identity and expose upstream breaking
+changes. Use them for native and expert APIs. For supported application
+entry points, keep the existing paths, signatures and error behavior.
+Use a private-field wrapper only where a type must evolve independently
+or an existing trait implementation needs a local type. Implement the
+optional codec traits beside the native types that own the jobs.
+Forward through compatibility wrappers without resolving settings twice.
+
+Test the paired dependency graph for a single identity of each shared
+pixel and codec contract. Pin unpublished revisions for development.
+Before publishing, raise minimum versions to the first compatible
+registry releases and build an external consumer without patches.
 
 ## What callers use
 
@@ -20,11 +51,10 @@ work and reports its outcome. This proposal describes a migration. The
 | Preserve exact frame timing | Animation frame jobs |
 | Control codec-specific tools directly | Native `LossyConfig`, `LosslessConfig` and decoder options |
 
-Today the config and job adapters require the `zencodec` feature. Make
-them available by default in the next paired release, subject to the
-feature and consumer checks below. The crate already depends on
-`zencodec`. Keep `encode` and `decode` independently selectable. Enable
-multicore operation for both directions by default, with explicit
+Today the config and job adapters require the `zencodec` feature. Consider enabling
+them by default after the feature and consumer checks below. The crate already depends on
+`zencodec`. Keep `encode` and `decode` independently selectable. Keep
+multicore operation enabled by default in both directions, with explicit
 sequential operation for callers that parallelize across images. Keep CMS
 available by default for color-managed decode.
 
@@ -72,7 +102,7 @@ image characteristics. Execution gets the threading policy from the job
 and resolves effort when the dimensions are known. These decisions become
 harder to keep consistent when work can stop early.
 
-Use one internal resolver with three stages. Keep the config reusable
+Put one resolver in `jxl-encoder`. Keep the config reusable
 across images. The job owns metadata, resource limits and the progress
 handle. The encoder owns the resolved native settings and any buffers
 that must live through finish.
@@ -126,16 +156,8 @@ decoded samples must still match.
 not express a deadline. Preserve its meaning. Keep unsupported work
 requests explicit until the native encoder can enforce them.
 
-- **zenjxl** owns request validation, data conversion, metadata, resource
-  admission, and forwarding per-job controls. It presents the same
-  semantics to one-shot, row and animation callers.
-- **jxl-encoder** owns content analysis, candidate selection, reused
-  transforms and quantization, rollback and final bitstream writing.
-  Sample `zenanalyze` features once when they can change a decision. Use
-  them to order trials. Flat areas alone can occur in real photographs.
-- **zenjxl-decoder** owns bitstream parsing, rendering and native decode
-  checkpoints. The wrapper coordinates input, output, orientation,
-  color policy and memory retained outside the decoder.
+Sample `zenanalyze` features once when they can change a decision.
+Use them to order trials. Flat areas alone can occur in real photographs.
 
 Start optional search with opaque sRGB8 lossy stills. Establish a viable
 baseline at the low end of the effort window, then spend bounded work on
@@ -193,21 +215,30 @@ complete candidate. Keep ordinary cancellation available everywhere.
 
 ## Migration and evidence
 
-1. Verify multicore and sequential round trips, feature isolation and
-   peak memory. Test a standalone consumer with the paired dependency
-   graph. Before release, repeat it without workspace patches. Check
-   encode-only, decode-only, metadata-only and WebAssembly builds.
-2. Move settings resolution behind the existing API. Compare operating
-   points, estimates and actual native choices for one-shot, padded rows
-   and animation. Preserve existing errors, fingerprints and deterministic
-   bitstreams for unchanged settings. Review the public API diff.
-3. Add encoder progress and optional early finish once native support is
-   available. Test requests before the first candidate, mid-trial, during
-   commit and at finalization with a controllable clock. Race finish with
-   cancellation. Independently decode every successful test output.
-4. Compare fixed effort, deterministic windows and deadlines across image
-   classes, dimensions, quality targets and worker counts. Report size at
-   matched quality, time to first valid result, peak memory, prediction
-   error, deadline overrun and finish latency. Include a control with
-   reporting disabled. Keep automatic trials opt-in until the measured
-   trade-off justifies a default.
+Land each native implementation before switching the facade. Keep a
+forwarding path until existing callers have a tested migration.
+
+1. **RGB8 lossless trials.** Move the expert policy into `jxl-encoder`.
+   Preserve the one- and four-candidate paths, first-on-tie rule and
+   facade error type. Check padded rows, the 256-color boundary, the
+   near-gray threshold, exact bytes against the prior sweep definitions
+   and independent pixel round trips.
+2. **Operating points and encode jobs.** Move resolution, estimates and
+   the optional encode traits together. Compare reported and executed
+   settings for stills, rows and animation. Check fingerprints, worker
+   limits and size prediction error separately from byte reproducibility.
+   Move JPEG recompression and closed-loop helpers behind native calls.
+3. **Decode jobs and container operations.** Move the optional decode
+   traits, inventory and metadata handling, then incremental, animation
+   and HDR paths. Compare each output with its existing counterpart and
+   independent decoders. Exercise limits and malformed input.
+4. **Adaptive effort.** Compare fixed effort, deterministic windows and
+   deadlines across content, sizes, quality targets and worker counts.
+   Measure bytes at matched quality, time to first valid result, peak
+   memory, deadline overrun and finish latency. Race finish with cancel
+   before, during and after a trial. Include a reporting-disabled control.
+   Keep automatic trials opt-in until measurements justify a default.
+5. **Facade cleanup.** Delete redundant policy and move remaining sweep
+   tooling out of the runtime path. Review public API snapshots and test
+   default, sequential, encode-only, decode-only, metadata-only and
+   WebAssembly consumers before removing any compatibility adapter.
