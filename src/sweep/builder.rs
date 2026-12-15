@@ -449,14 +449,16 @@ pub(super) fn coarsen_keep_endpoints(points: &[(Option<f32>, f32)]) -> Vec<(Opti
 // Cross product
 // ============================================================================
 
-fn strategy_token(s: &EncoderStrategy) -> &'static str {
+fn strategy_token(s: &EncoderStrategy) -> alloc::borrow::Cow<'static, str> {
     match s {
         EncoderStrategy::Libjxl => "libjxl",
         EncoderStrategy::LeanFaster => "lean",
         EncoderStrategy::Zenjxl => "zen",
         EncoderStrategy::Aggressive => "aggr",
         EncoderStrategy::Custom(_) => "custom",
+        other => return alloc::borrow::Cow::Owned(format!("other{other:?}")),
     }
+    .into()
 }
 
 impl LossyVariant {
@@ -490,7 +492,10 @@ impl LossyVariant {
         match self.progressive {
             ProgressiveMode::Single => {}
             ProgressiveMode::QuantizedAcFullAc => s.push_str("-prog1"),
-            ProgressiveMode::DcVlfLfAc => s.push_str("-prog2"),
+            ProgressiveMode::Quantized3Pass => s.push_str("-prog2"),
+            ProgressiveMode::Spectral => s.push_str("-spectral"),
+            ProgressiveMode::SalienceSpectral => s.push_str("-salience"),
+            other => s.push_str(&format!("-prog{other:?}")),
         }
         if self.noise {
             s.push_str("-noise");
@@ -776,7 +781,7 @@ fn cross(
 /// lossy    = vd-e<u8>_<strategy>_<label>[-flag…](_q<f32> | _d<f32>)
 /// lossless = mod-e<u8>_<label>[-flag…]
 /// strategy = libjxl | lean | zen | aggr        (custom#… errors)
-/// lossy flags    = exp | gab0 | gab1 | epf<i8> | prog1 | prog2
+/// lossy flags    = exp | gab0 | gab1 | epf<i8> | prog1 | prog2 | spectral | salience
 ///                | noise | fd<u8> | ans0 | ans1
 ///                | ad<f32> | asq<f32> | keepinv          (alpha class)
 /// lossless flags = exp | pred<u8> | gss<u8> | fd<u8> | pal<i64>
@@ -856,7 +861,9 @@ pub fn variant_from_cell_id(id: &str) -> Result<SweepVariant, String> {
                 "gab1" => v.gaborish = Some(true),
                 "gab0" => v.gaborish = Some(false),
                 "prog1" => v.progressive = ProgressiveMode::QuantizedAcFullAc,
-                "prog2" => v.progressive = ProgressiveMode::DcVlfLfAc,
+                "prog2" => v.progressive = ProgressiveMode::Quantized3Pass,
+                "spectral" => v.progressive = ProgressiveMode::Spectral,
+                "salience" => v.progressive = ProgressiveMode::SalienceSpectral,
                 "noise" => v.noise = true,
                 "ans1" => v.ans = Some(true),
                 "ans0" => v.ans = Some(false),
