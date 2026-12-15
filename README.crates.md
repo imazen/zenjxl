@@ -175,6 +175,18 @@ on completion.
 
 **HDR metadata** -- `JxlInfo` exposes `intensity_target`, `min_nits`, `relative_to_max_display`, and `linear_below` from the JXL tone mapping header.
 
+## Threading
+
+Encoding and decoding use multicore processing by default. For a single
+worker, use `.with_threads(1)` on the native encoder config and pass
+`Some(false)` to `decode_with_parallel`. Jobs using the `zencodec`
+adapter accept `ThreadingPolicy::Sequential` through `ResourceLimits`.
+
+At efforts 1–7, automatic lossless tree selection can choose different
+trees depending on worker count. The compressed bytes may change. The
+decoded pixels stay exact. To select the previous feature set, disable
+default features and enable `encode`, `decode` and `cms`.
+
 ## Feature flags
 
 | Flag | Default | Description |
@@ -182,8 +194,8 @@ on completion.
 | `decode` | yes | JPEG XL decoding via [zenjxl-decoder](https://github.com/imazen/zenjxl-decoder) (with `brob` compressed metadata) |
 | `encode` | yes | JPEG XL encoding via [jxl-encoder](https://github.com/imazen/jxl-encoder) — lossless (modular) + lossy (VarDCT) |
 | `cms` | yes | Pure-Rust [`lcms`](https://crates.io/crates/lcms) default color management for XYB+ICC and CMYK (requires `decode`; pluggable via `with_cms`) |
-| `threads` | no | Multithreaded decoding via rayon (requires `decode`) |
-| `parallel` | no | Per-frame parallelism inside the encoder via rayon (requires `encode`) |
+| `threads` | yes | Multithreaded decoding via rayon (requires `decode`) |
+| `parallel` | yes | Per-frame parallelism inside the encoder via rayon (requires `encode`) |
 | `butteraugli-loop` | no | Perceptual quality tuning during encode (requires `encode`) |
 | `jpeg-lossy` | no | Lossy JPEG → JXL recompression to a quality target (requires `encode` + `decode`) |
 | `zencodec` | no | Config/Job/Executor trait integration (one-shot, push, native incremental streaming, animation, `how-far` Pulse) |

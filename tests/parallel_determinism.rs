@@ -138,3 +138,26 @@ fn lossy_e9_threads_byte_identical() {
     let px = synthetic_rgb8();
     assert_thread_invariant("lossy e9 d1.0", |t| encode_lossy(9, t, &px));
 }
+
+/// At e7 the automatic tree policy can change the compressed bytes.
+#[cfg(feature = "decode")]
+#[test]
+fn lossless_e7_auto_preserves_pixels_across_worker_counts() {
+    use zenpixels::PixelFormat;
+
+    let px = synthetic_rgb8();
+    for threads in [0, 1, 4] {
+        let encoded = encode_lossless(7, SectionedTrees::Auto, threads, &px);
+        for parallel in [None, Some(false)] {
+            let decoded =
+                zenjxl::decode_with_parallel(&encoded, None, &[PixelFormat::RGB8_SRGB], parallel)
+                    .unwrap();
+            let pixels = decoded.pixels.as_view();
+            assert_eq!((pixels.width(), pixels.height()), (W, H));
+            for y in 0..H {
+                let start = (y * W * 3) as usize;
+                assert_eq!(pixels.row(y), &px[start..start + (W * 3) as usize]);
+            }
+        }
+    }
+}

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- Enable multicore encoding (`parallel`) and decoding (`threads`) by default.
+  Automatic lossless tree selection at efforts 1–7 can change file size with
+  worker count. Disable defaults and select `encode,decode,cms` for the
+  previous feature set.
+
 ### QUEUED BREAKING CHANGES
 
 - Use jxl-encoder 0.5.0 at `6618b8e3` to share the pixel 0.6 Orientation
