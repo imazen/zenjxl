@@ -11,7 +11,7 @@
 //! progressive (or not) — `progressive_ac.jxl` from the decoder's corpus is
 //! ~497 KB, too large to commit. The encoder's `with_progressive` /
 //! single-pass behaviour was confirmed against the decoder gate during Part B:
-//! `DcVlfLfAc` / `QuantizedAcFullAc` / `with_lf_frame` all trip the gate, a
+//! `Quantized3Pass` / `QuantizedAcFullAc` / `with_lf_frame` all trip the gate, a
 //! plain config does not.
 
 #![cfg(all(feature = "decode", feature = "zencodec", feature = "encode"))]
@@ -19,11 +19,7 @@
 use std::borrow::Cow;
 
 use zencodec::decode::{Decode, DecodeJob, DecodePolicy, DecoderConfig};
-// `ProgressiveMode` is re-exported from zenjxl only under the `__expert`
-// feature; reference it from the jxl-encoder dev-dependency directly so this
-// test stays on the stable feature set (`encode` is enough to build fixtures).
-use jxl_encoder::ProgressiveMode;
-use zenjxl::{JxlDecoderConfig, JxlError, LossyConfig, PixelLayout};
+use zenjxl::{JxlDecoderConfig, JxlError, LossyConfig, PixelLayout, ProgressiveMode};
 
 const W: u32 = 64;
 const H: u32 = 64;
@@ -43,12 +39,12 @@ fn structured_pixels() -> Vec<u8> {
     v
 }
 
-/// Encode a 3-pass progressive JXL (`ProgressiveMode::DcVlfLfAc`).
+/// Encode a 3-pass progressive JXL (`ProgressiveMode::Quantized3Pass`).
 fn progressive_jxl() -> Vec<u8> {
     LossyConfig::new(2.0)
         .with_effort(3)
         .with_threads(1)
-        .with_progressive(ProgressiveMode::DcVlfLfAc)
+        .with_progressive(ProgressiveMode::Quantized3Pass)
         .encode(&structured_pixels(), W, H, PixelLayout::Rgb8)
         .expect("encode progressive fixture")
 }

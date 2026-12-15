@@ -9,8 +9,9 @@
 
 ### QUEUED BREAKING CHANGES
 
-- Use jxl-encoder 0.5.0 at `6618b8e3` to share the pixel 0.6 Orientation
-  and gain-map metadata contract across the zencodec and JPEG-lossy paths.
+- Use the current jxl-encoder development revision for RGB8 lossless trials.
+  The expert sweep identifier `prog2` keeps the precision-split mode,
+  now called `Quantized3Pass` instead of `DcVlfLfAc`.
 
 - The zenpixels 0.6 cohort replaces `PixelBuffer`, `PixelSlice` and
   `PixelDescriptor` with `PixelBuf`, `PixelView` and `PixelFormat`.

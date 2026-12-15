@@ -54,7 +54,7 @@
 //! | epf_level | −1–3 | −1, 0, 3 | libjxl `--epf` range; −1 = auto (default) |
 //! | gaborish | bool | default, off | effort-profile default; user-disableable mode |
 //! | ans | bool | default, off | `with_ans`; off = prefix coding |
-//! | progressive | enum | Single, QuantizedAcFullAc, DcVlfLfAc | `ProgressiveMode` variants |
+//! | progressive | enum | Single, QuantizedAcFullAc, Quantized3Pass | `ProgressiveMode` variants |
 //! | faster_decoding | 0–4 | lossy: 0, 4; lossless: 0, 2 | Native tiers. VarDCT tiers simplify entropy and can suppress large transforms and filters. Modular tier 2 selects small groups when the size is automatic. |
 //! | noise | bool | off, on | `with_noise` synthesis |
 //! | alpha (lossy, CLASS-CONDITIONAL) | [`AlphaCoding`](crate::sweep::AlphaCoding) | `modes_full_alpha` only: Lossless, Quantized(2), Quantized(10), Squeezed(2), Squeezed(10) | `with_alpha_distance` + `with_alpha_squeeze`. The alpha quantizer is `q = floor(0.025·d·bitdepth_correction·0.35·1.1·163.84)` (jxl-encoder `compute_extra_pixel_quantizer`, libjxl `enc_modular.cc:973-1027`), so at 8-bit alpha `d = 2 → q = 3`, `d = 10 → q = 15`, and **`d ≤ 1.0 → q = 1 ≡ Lossless`** (the neutral-value no-op spelling — measured byte-identical 2026-08-28; never curate it). Squeezed = the responsive=1 Haar path (upstream chunk 2/2.b/3 — engaged only with `d > 0` AND a non-constant alpha plane). Byte-inert without an alpha plane — see the class-conditional note below |
@@ -597,7 +597,7 @@ impl LossyAxes {
         axes.epf_levels.extend([0, 3]);
         axes.progressive.extend([
             ProgressiveMode::QuantizedAcFullAc,
-            ProgressiveMode::DcVlfLfAc,
+            ProgressiveMode::Quantized3Pass,
         ]);
         axes.noise.push(true);
         // Tier 4 only: tier 2's lossy-side effect is patches-off, and

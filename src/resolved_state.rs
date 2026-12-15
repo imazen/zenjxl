@@ -8,7 +8,7 @@
 use core::hash::{Hash, Hasher};
 
 use jxl_encoder::api::{EncoderStrategy, SectionedTrees};
-use jxl_encoder::{LosslessConfig, LossyConfig};
+use jxl_encoder::{LosslessConfig, LossyConfig, ProgressiveMode};
 use zenpixels::ColorSpace;
 
 /// Read the native config after effort, distance and tier resolution. The
@@ -35,7 +35,19 @@ impl ResolvedState<'_> {
                 hash.strategy(config.strategy());
                 gaborish(config).hash(&mut hash);
                 hash.write_i8(config.epf_level());
-                hash.write_u8(config.progressive() as u8);
+                // Keep legacy sweep fingerprints independent of native enum order.
+                match config.progressive() {
+                    ProgressiveMode::Single => hash.write_u8(0),
+                    ProgressiveMode::QuantizedAcFullAc => hash.write_u8(1),
+                    ProgressiveMode::Quantized3Pass => hash.write_u8(2),
+                    ProgressiveMode::Spectral => hash.write_u8(3),
+                    ProgressiveMode::SalienceSpectral => hash.write_u8(4),
+                    other => {
+                        hash.write_u8(0xff);
+                        hash.write(alloc::format!("{other:?}").as_bytes());
+                        hash.write_u8(0xff);
+                    }
+                }
                 config.noise().hash(&mut hash);
                 hash.write_u8(config.faster_decoding());
                 config.ans().hash(&mut hash);
@@ -108,6 +120,11 @@ impl Fingerprint {
                 self.write_u8(4);
                 self.write(alloc::format!("{custom:?}").as_bytes());
                 // Debug text is UTF-8. Delimit it before subsequent fields.
+                self.write_u8(0xff);
+            }
+            other => {
+                self.write_u8(5);
+                self.write(alloc::format!("{other:?}").as_bytes());
                 self.write_u8(0xff);
             }
         }

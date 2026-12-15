@@ -33,7 +33,7 @@ zenpixels = { version = ">=0.6.0, <0.8.0", default-features = false, features = 
 # Pixel orientation, HDR measurements, and export ICC profiles for the adapter.
 zenpixels-convert = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
 jxl = { version = "0.4.0", package = "zenjxl-decoder", optional = true }
-jxl-encoder = { version = "0.5.0", optional = true, default-features = false, features = ["std", "convenience"] }
+jxl-encoder = { version = "0.4.0", optional = true, default-features = false, features = ["std", "convenience"] }
 # Source-quality detection (header-only) for the inferred-target floor predictor
 # (jpeg-lossy feature). That feature explicitly enables zenjpeg metadata
 # for its quality probe; default features remain disabled.
@@ -47,9 +47,8 @@ zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 [patch.crates-io]
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "7b806f0dd39cb1f9183e6ba25c7abda8a3db0c9a" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "91a0df457187e5f559c1c96800ea60bacf0dafba" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
-butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
