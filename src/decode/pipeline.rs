@@ -408,8 +408,15 @@ pub(crate) fn decode_with_still_admission_and_cms(
         .with_limits(base_opts.limits().clone())
         .with_pulse(base_opts.pulse().clone())
         .with_adjust_orientation(base_opts.adjust_orientation());
-    let mut decoder = read_header_with_stop(&mut input, make_options, admission, step_stop)?;
-    let meta = configure_decoder_header(&mut decoder, preferred, limits, cms.has_cms(), true)?;
+    let (decoder, meta) = read_decode_header(
+        &mut input,
+        make_options,
+        admission,
+        step_stop,
+        preferred,
+        limits,
+        cms.has_cms(),
+    )?;
 
     // Phase 2 & 3: frame info + decode pixels.
     let (buf, final_decoder) =
@@ -425,6 +432,55 @@ pub(crate) fn decode_with_still_admission_and_cms(
         stop.as_deref(),
         step_stop,
     )
+}
+
+pub(crate) fn read_decode_header(
+    input: &mut &[u8],
+    make_options: impl Fn() -> JxlDecoderOptions,
+    admission: Option<HeaderAdmission<'_>>,
+    stop: Option<&dyn enough::Stop>,
+    preferred: &[PixelFormat],
+    limits: Option<&JxlLimits>,
+    has_cms: bool,
+) -> Result<(JxlDecoder<WithImageInfo>, DecodedHeaderMeta), At<JxlError>> {
+    let original = *input;
+    let mut decoder = read_header_with_stop(input, &make_options, admission, stop)?;
+    let mut meta = configure_decoder_header(&mut decoder, preferred, limits, has_cms, true)?;
+    if let Some(rule) = admission
+        && rule.mode.level() == JxlCodestreamLevel::Level10
+        && !meta.has_animation
+        && let Some(caller_limits) = rule.limits
+        && let Some(budget) = caller_limits.max_memory_bytes
+    {
+        // The wrapper allocates and holds the destination while the native
+        // decoder works. Its tracker cannot see that allocation. Open the
+        // pixel pass with the remaining budget once output geometry is known.
+        let output_bytes = meta.buf_size as u64;
+        caller_limits
+            .check_memory(output_bytes.saturating_add(1))
+            .map_err(limit_error)?;
+        let native_budget = budget - output_bytes;
+        drop((decoder, meta));
+        *input = original;
+        decoder = read_header_with_stop(
+            input,
+            || {
+                let mut options = make_options();
+                let limits = options.limits_mut();
+                limits.set_max_memory_bytes(Some(
+                    limits
+                        .max_memory_bytes()
+                        .unwrap_or(native_budget)
+                        .min(native_budget),
+                ));
+                options
+            },
+            admission,
+            stop,
+        )?;
+        meta = configure_decoder_header(&mut decoder, preferred, limits, has_cms, true)?;
+    }
+    Ok((decoder, meta))
 }
 
 #[allow(clippy::too_many_arguments)]

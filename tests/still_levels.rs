@@ -11,7 +11,7 @@ use zencodec::decode::{AnimationFrameDecoder, Decode, DecodeJob, DecoderConfig};
 use zencodec::encode::{EncodeJob, Encoder, EncoderConfig, Fidelity};
 use zencodec::errors::{ErrorCategory, LimitKind, ResourceError};
 use zencodec::how_far::{Stop, StopOnly, StopReason};
-use zencodec::{ResourceLimits, SharedPulse};
+use zencodec::{ResourceLimits, SharedPulse, ThreadingPolicy};
 use zenjxl::{JxlCodestreamLevel, JxlDecoderConfig, JxlEncoderConfig, JxlError};
 use zenpixels::{PixelBuf, PixelFormat, SampleType};
 
@@ -166,6 +166,83 @@ fn level10_retains_caller_geometry_input_pixel_and_memory_caps() {
         memory.error().category(),
         ErrorCategory::Resource(ResourceError::Limits(LimitKind::Memory))
     );
+}
+
+#[test]
+fn level10_memory_budget_includes_the_owned_output_frame() {
+    use jxl::api::{
+        Endianness, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderLimits, JxlDecoderOptions,
+        JxlOutputBuffer, JxlPixelFormat, ProcessingResult,
+    };
+
+    let data = f32_still();
+    let preferred = [PixelFormat::RGBF32_LINEAR];
+    let stride = 32 * 3 * size_of::<f32>();
+    let output_bytes = stride * 16;
+    let native_fits = |budget| {
+        let limits = JxlDecoderLimits::default()
+            .with_max_codestream_level(JxlCodestreamLevel::Level10)
+            .with_max_memory_bytes(budget);
+        let options = JxlDecoderOptions::default()
+            .with_limits(limits)
+            .with_parallel(false);
+        let mut input = data.as_slice();
+        let Ok(ProcessingResult::Complete { result: mut native }) =
+            JxlDecoder::new(options).process(&mut input)
+        else {
+            return false;
+        };
+        native.set_pixel_format(JxlPixelFormat {
+            color_type: JxlColorType::Rgb,
+            color_data_format: Some(JxlDataFormat::F32 {
+                endianness: Endianness::native(),
+            }),
+            extra_channel_format: Vec::new(),
+        });
+        let Ok(ProcessingResult::Complete { result: frame }) = native.process(&mut input) else {
+            return false;
+        };
+        let mut pixels = vec![0; output_bytes];
+        matches!(
+            frame.process(
+                &mut input,
+                &mut [JxlOutputBuffer::new(&mut pixels, 16, stride)]
+            ),
+            Ok(ProcessingResult::Complete { .. })
+        )
+    };
+    let decode = |budget| {
+        level10()
+            .job()
+            .with_limits(
+                ResourceLimits::none()
+                    .with_threading(ThreadingPolicy::Sequential)
+                    .with_max_memory(budget),
+            )
+            .decoder(Cow::Borrowed(&data), &preferred)
+            .and_then(|decoder| decoder.decode())
+    };
+    let (mut low, mut high) = (0, 16 << 20);
+    assert!(native_fits(high));
+    while low + 1 < high {
+        let middle = low + (high - low) / 2;
+        if native_fits(middle) {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let baseline = decode(16 << 20).unwrap();
+    let pixels = baseline.pixels().to_contiguous_bytes().unwrap();
+    assert_eq!(pixels.len(), output_bytes);
+    let budget = high + output_bytes as u64;
+    let error = decode(budget - 1).unwrap_err();
+    assert_eq!(
+        error.error().category(),
+        ErrorCategory::Resource(ResourceError::Limits(LimitKind::Memory))
+    );
+    let actual = decode(budget).unwrap();
+    assert_eq!(actual.pixels().to_contiguous_bytes().unwrap(), pixels);
 }
 
 #[test]

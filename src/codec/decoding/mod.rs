@@ -25,7 +25,8 @@ use crate::decode::{
     adopt_pixels, alloc_pixel_storage, clamp_f32_buf, clamp_f32_strided, configure_decoder_header,
     decode_frame_to_storage, decode_with_still_admission_and_cms, direct_output_buffer_compatible,
     finish_decoded_frame, hdr_metadata, map_err, probe, probe_output_with_cms,
-    probe_output_with_cms_and_loops, read_header_with_stop, still_output_orientation,
+    probe_output_with_cms_and_loops, read_decode_header, read_header_with_stop,
+    still_output_orientation,
 };
 
 #[inline]
@@ -131,7 +132,9 @@ impl JxlDecoderConfig {
     ///
     /// Level 10 permits higher sample precision and wider Modular bounds.
     /// Still canvas and preview retain Level 5 axis, area and ICC bounds,
-    /// and tighter request limits still apply. Animation admission is
+    /// and tighter request limits still apply. When a one-shot Level 10
+    /// still decode carries a memory limit, the wrapper reserves its output
+    /// buffer from the native decoder's allowance. Animation admission is
     /// configured separately. Recursive auxiliary codestreams retain Level 5.
     #[must_use]
     pub fn with_max_still_codestream_level(mut self, level: JxlCodestreamLevel) -> Self {
@@ -1416,18 +1419,14 @@ impl JxlDecoder<'_> {
                     stages
                         .begin(header_k)
                         .complete_with_classified(is_jxl_stop, |stage| {
-                            let mut decoder = read_header_with_stop(
+                            let (decoder, meta) = read_decode_header(
                                 &mut input,
                                 make_options,
                                 Some(admission),
                                 Some(stage),
-                            )?;
-                            let meta = configure_decoder_header(
-                                &mut decoder,
                                 &self.preferred,
                                 native_limits.as_ref(),
                                 cms.has_cms(),
-                                true,
                             )?;
                             stage.advance(1);
                             Ok((decoder, meta))
