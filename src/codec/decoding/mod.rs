@@ -1500,3 +1500,25 @@ impl zencodec::decode::Decode for JxlDecoder<'_> {
 }
 
 // ── JxlAnimationFrameDecoder ──────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::JxlDecoderConfig;
+    use zencodec::OrientationHint;
+    use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
+
+    #[test]
+    fn decoder_job_preserves_explicit_decode_options() {
+        let config = core::hint::black_box(JxlDecoderConfig::new());
+        config.validate().unwrap();
+
+        let job = config
+            .job()
+            .with_extract_gain_map(core::hint::black_box(true))
+            .with_orientation(core::hint::black_box(OrientationHint::Correct))
+            .with_start_frame_index(core::hint::black_box(2));
+        assert!(job.extract_gain_map);
+        assert_eq!(job.orientation, OrientationHint::Correct);
+        assert_eq!(job.start_frame_index, 2);
+    }
+}
