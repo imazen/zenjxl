@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenjxl.txt 111 lines (supported surface) | zenjxl.features.txt 117 added (features: butteraugli-loop,cms,collections,decode,encode,inventory,jpeg-lossy,metadata-rewrite,parallel,reconstruct-hdr,threads,zencodec) | zenjxl.internal.txt 237 lines (12 hidden + 399 excluded-feature)
+# files: zenjxl.txt 108 lines (supported surface) | zenjxl.features.txt 117 added (features: butteraugli-loop,cms,collections,decode,encode,inventory,jpeg-lossy,metadata-rewrite,parallel,reconstruct-hdr,threads,zencodec) | zenjxl.internal.txt 237 lines (12 hidden + 399 excluded-feature)
 
 ## summary
 #
@@ -15,15 +15,15 @@
 #   free functions                              5
 #   struct fields                              38
 #   enum variants                              25
-#   re-exports                                 23
+#   re-exports                                 20
 #   trait roster entries (type × trait)        27
 #   auto-trait-complete types                   5
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                          100
+#   (root)                           97
 
-## items (100 lines)
+## items (97 lines)
 
 pub mod zenjxl
 pub use GainMapBundle
@@ -36,7 +36,6 @@ pub use LosslessConfig
 pub use LossyConfig
 pub use PixelLayout
 pub use ProgressiveMode
-pub use append_gain_map_box
 pub use calibrated_jxl_quality
 pub use encode_bgra8
 pub use encode_bgra8_lossless
@@ -46,8 +45,6 @@ pub use encode_rgb8
 pub use encode_rgb8_lossless
 pub use encode_rgba8
 pub use encode_rgba8_lossless
-pub use is_bare_codestream
-pub use is_container
 pub use quality_to_distance
 #[non_exhaustive] pub enum JxlError
 pub JxlError::Cancelled(enough::reason::StopReason)
@@ -120,7 +117,7 @@ pub struct JxlLimits
 pub JxlLimits::max_memory_bytes: core::option::Option<u64>
 pub JxlLimits::max_pixels: core::option::Option<u64>
 pub fn decode(&[u8], core::option::Option<&JxlLimits>, &[zenpixels::color::PixelFormat]) -> core::result::Result<JxlDecodeOutput, whereat::at::At<JxlError>>
-pub fn decode_with_options(&[u8], core::option::Option<&JxlLimits>, &[zenpixels::color::PixelFormat], core::option::Option<bool>, core::option::Option<alloc::sync::Arc<dyn enough::Stop>>) -> core::result::Result<JxlDecodeOutput, whereat::at::At<JxlError>>
+pub fn decode_with_options(&[u8], core::option::Option<&JxlLimits>, &[zenpixels::color::PixelFormat], core::option::Option<bool>, core::option::Option<alloc::rcs::arc::Arc<dyn enough::Stop>>) -> core::result::Result<JxlDecodeOutput, whereat::at::At<JxlError>>
 pub fn decode_with_parallel(&[u8], core::option::Option<&JxlLimits>, &[zenpixels::color::PixelFormat], core::option::Option<bool>) -> core::result::Result<JxlDecodeOutput, whereat::at::At<JxlError>>
 pub fn probe(&[u8]) -> core::result::Result<JxlInfo, whereat::at::At<JxlError>>
 pub fn probe_still_with_level(&[u8], zenjxl_decoder::api::options::JxlCodestreamLevel) -> core::result::Result<JxlInfo, whereat::at::At<JxlError>>
