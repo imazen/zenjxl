@@ -2,6 +2,34 @@ extern crate std;
 
 use super::*;
 
+#[test]
+fn probe_box_walk_keeps_legacy_end_of_file_framing() {
+    let mut data = b"\0\0\0\x0cJXL \r\n\x87\n".to_vec();
+    data.extend_from_slice(&1u32.to_be_bytes());
+    data.extend_from_slice(b"xml ");
+    data.extend_from_slice(&19u64.to_be_bytes());
+    data.extend_from_slice(b"xmp");
+    let prefix = data.len();
+
+    for (short_size, long_size, expected) in [(0u32, None, 3usize), (1, Some(0u64), 2)] {
+        data.truncate(prefix);
+        data.extend_from_slice(&short_size.to_be_bytes());
+        data.extend_from_slice(b"hCdR");
+        if let Some(size) = long_size {
+            data.extend_from_slice(&size.to_be_bytes());
+        }
+        data.extend_from_slice(&[0x03, 0xe8, 0x01, 0x90]);
+        let boxes: Vec<_> = probe_boxes(&data).collect();
+        assert_eq!(boxes.len(), expected);
+        assert_eq!(boxes[1].kind(), *b"xml ");
+        assert_eq!(boxes[1].payload(), b"xmp");
+        if short_size == 0 {
+            assert_eq!(boxes[2].kind(), *b"hCdR");
+            assert_eq!(boxes[2].payload(), &[0x03, 0xe8, 0x01, 0x90]);
+        }
+    }
+}
+
 #[cfg(feature = "zencodec")]
 #[test]
 fn level10_animation_intersects_native_header_cap_including_zero() {

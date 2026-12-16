@@ -41,7 +41,7 @@ jxl-encoder = { version = "0.4.0", optional = true, default-features = false, fe
 # Unpublished paired contract and native backends, pinned for reproducible CI.
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "a05722ad56c5169c0c066976e3b4cb2f714436c4" }
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "88e60f71ca727fbcb74845a8b634fe9e41b56694" }
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "1bda6fc56bec8f4ffd82b04e1314bb300f79dc29" }
