@@ -99,7 +99,7 @@ pub(crate) fn probe_output_with_cms_and_loops(
     let meta = configure_decoder_header(&mut decoder, &[], None, cms.has_cms(), false)?;
     let spec = meta.spec.clone();
     let hdr = hdr_metadata(data, meta.intensity_target);
-    let (exif, xmp) = probe_container_metadata(data, &mut decoder, make_options)?;
+    let (exif, xmp) = probe_container_metadata(data, &mut decoder, make_options, admission)?;
     Ok((meta.into_jxl_info(hdr, exif, xmp), spec, loop_count))
 }
 
@@ -185,13 +185,20 @@ fn probe_container_metadata(
     data: &[u8],
     decoder: &mut JxlDecoder<WithImageInfo>,
     make_options: impl Fn() -> JxlDecoderOptions,
+    admission: Option<HeaderAdmission<'_>>,
 ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), At<JxlError>> {
     let mut exif = decoder.take_exif();
     let mut xmp = decoder.take_xmp();
     let (trailing_exif, trailing_xmp, has_trailing_brob) = scan_trailing_raw_metadata_boxes(data);
     if has_trailing_brob {
-        let trailing_opts = make_options().with_scan_frames_only(true);
-        match scan_trailing_boxes(data, trailing_opts, None) {
+        let mut input = data;
+        let trailing = read_header(
+            &mut input,
+            || make_options().with_scan_frames_only(true),
+            admission,
+        )
+        .and_then(|decoder| scan_trailing_frames(&mut input, decoder, None));
+        match trailing {
             Ok((_, ex, xm, _)) => {
                 exif = ex.or(exif);
                 xmp = xm.or(xmp);
@@ -544,24 +551,22 @@ pub(crate) fn decode_frame_to_storage(
     Ok((buf, final_decoder))
 }
 
+type TrailingBoxes = (
+    Option<jxl::api::GainMapBundle>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
 /// Read an animation's trailing metadata without decoding later frames.
 /// The scan carries the same configured limits and cancellation token as the
 /// first-frame decode. The caller preserves the decoded first frame if later
 /// framing is malformed; cancellation and resource failures remain errors.
-#[allow(clippy::type_complexity)]
 fn scan_trailing_boxes(
     data: &[u8],
     options: JxlDecoderOptions,
     step_stop: Option<&dyn enough::Stop>,
-) -> Result<
-    (
-        Option<jxl::api::GainMapBundle>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-    ),
-    At<JxlError>,
-> {
+) -> Result<TrailingBoxes, At<JxlError>> {
     use jxl::api::states;
     let mut input = data;
     let decoder = JxlDecoder::<states::Initialized>::new(options);
@@ -570,18 +575,23 @@ fn scan_trailing_boxes(
         None => decoder.process(&mut input),
     }
     .map_err(|e| e.map_error(map_err))?;
-    let ProcessingResult::Complete {
-        result: mut decoder,
-    } = init_res
-    else {
+    let ProcessingResult::Complete { result: decoder } = init_res else {
         return Err(whereat::at!(JxlError::UnexpectedEof(
             "animation metadata header".into()
         )));
     };
+    scan_trailing_frames(&mut input, decoder, step_stop)
+}
+
+fn scan_trailing_frames(
+    input: &mut &[u8],
+    mut decoder: JxlDecoder<WithImageInfo>,
+    step_stop: Option<&dyn enough::Stop>,
+) -> Result<TrailingBoxes, At<JxlError>> {
     while decoder.has_more_frames() {
         let frame_res = match step_stop {
-            Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
-            None => decoder.process(&mut input),
+            Some(s) => decoder.process_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
+            None => decoder.process(input),
         }
         .map_err(|e| e.map_error(map_err))?;
         let ProcessingResult::Complete { result: with_frame } = frame_res else {
@@ -590,10 +600,8 @@ fn scan_trailing_boxes(
             )));
         };
         let skip_res = match step_stop {
-            Some(s) => {
-                with_frame.skip_frame_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s))
-            }
-            None => with_frame.skip_frame(&mut input),
+            Some(s) => with_frame.skip_frame_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
+            None => with_frame.skip_frame(input),
         }
         .map_err(|e| e.map_error(map_err))?;
         let ProcessingResult::Complete { result } = skip_res else {
@@ -610,8 +618,8 @@ fn scan_trailing_boxes(
         decoder.take_hcdr(),
     );
     let drain_res = match step_stop {
-        Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
-        None => decoder.process(&mut input),
+        Some(s) => decoder.process_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
+        None => decoder.process(input),
     }
     .map_err(|e| e.map_error(map_err))?;
     match drain_res {
