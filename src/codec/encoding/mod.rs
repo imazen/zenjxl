@@ -2,11 +2,13 @@ use super::*;
 use alloc::borrow::Cow;
 use alloc::string::ToString;
 use alloc::vec::Vec;
+use jxl_encoder::codec::JxlJobError;
 use jxl_encoder::{AnimationFrame, AnimationParams, LosslessConfig, LossyConfig, PixelLayout};
 use zencodec::encode::{
     DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
-    EffortSupport, EncodeCapabilities, EncodeDeclaration, EncodeOutput, EncodeParams,
-    EncodeParamsError, EncodePlan, EncodePolicy, InputRetention, OperatingPoint, OutputTiming,
+    EffortSupport, EncodeCapabilities, EncodeDeclaration, EncodeJob as _, EncodeOutput,
+    EncodeParams, EncodeParamsError, EncodePlan, EncodePolicy, EncoderConfig as _, InputRetention,
+    OperatingPoint, OutputTiming,
 };
 use zencodec::estimate::ImageCharacteristics;
 
@@ -1336,62 +1338,68 @@ impl zencodec::encode::Encoder for JxlEncoder {
         JxlError::from(op).into()
     }
 
-    fn encode(mut self, pixels: PixelView<'_>) -> Result<EncodeOutput, At<zencodec::CodecError>> {
-        self.pixels_color = Some(pixels.format().color().clone());
-        self.pixels_origin = pixels.origin().cloned();
-        self.pixels_hdr = pixels.hdr();
-        // The fallible body stays `At<JxlError>` (internal `?` sites
-        // untouched); convert once at the boundary, preserving the trace.
-        (move || -> Result<EncodeOutput, At<JxlError>> {
-            let width = pixels.width();
-            let height = pixels.height();
-
-            // Rgbx8 / Bgrx8: byte 3 is undefined padding — strip to 3-channel RGB
-            // so the encoder doesn't treat the padding as alpha.
-            let pf = pixels.format().layout().order();
-            if pixels.format().layout().sample() == SampleType::U8
-                && matches!(pf, ChannelOrder::Rgbx | ChannelOrder::Bgrx)
+    fn encode(self, pixels: PixelView<'_>) -> Result<EncodeOutput, At<zencodec::CodecError>> {
+        let (width, height) = (pixels.width(), pixels.height());
+        if let Err(error) = self.check_limits(width, height) {
+            let layout = pixels.format().layout();
+            if layout.sample() != SampleType::U8
+                || !matches!(layout.order(), ChannelOrder::Rgbx | ChannelOrder::Bgrx)
             {
-                self.check_limits(width, height)?;
-                let raw = pixels
-                    .to_contiguous_bytes()
-                    .map_err(|error| whereat::at!(JxlError::OutOfMemory(error.to_string())))?;
-                let mut rgb =
-                    alloc::vec::Vec::with_capacity((width as usize) * (height as usize) * 3);
-                if matches!(pf, ChannelOrder::Rgbx) {
-                    for px in raw.as_chunks::<4>().0.iter() {
-                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-                    }
-                } else {
-                    // Bgrx8: swap B↔R while stripping.
-                    for px in raw.as_chunks::<4>().0.iter() {
-                        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-                    }
-                }
-                let encoded = self.encode_with_metadata(&rgb, width, height, PixelLayout::Rgb8)?;
-                let encoded = self.maybe_attach_gain_map(encoded)?;
-                self.check_encoded_output_size(&encoded)?;
-                return Ok(EncodeOutput::new(encoded, ImageFormat::Jxl)
-                    .with_mime_type("image/jxl")
-                    .with_extension("jxl"));
+                // The facade has always checked layout before rejecting the canvas.
+                Self::descriptor_to_layout(pixels.format()).map_err(zencodec::CodecError::of)?;
             }
-
-            let layout = Self::descriptor_to_layout(pixels.format())?;
-            self.check_limits(width, height)?;
-
-            let data = pixels
-                .to_contiguous_bytes()
-                .map_err(|error| whereat::at!(JxlError::OutOfMemory(error.to_string())))?;
-            let encoded = self.encode_with_metadata(&data, width, height, layout)?;
-            let encoded = self.maybe_attach_gain_map(encoded)?;
-            self.check_encoded_output_size(&encoded)?;
-
-            Ok(EncodeOutput::new(encoded, ImageFormat::Jxl)
-                .with_mime_type("image/jxl")
-                .with_extension("jxl"))
-        })()
-        .map_err(zencodec::CodecError::of)
+            return Err(zencodec::CodecError::of(error));
+        }
+        self.into_native_job()?
+            .encode(pixels)
+            .map_err(map_native_job_error)
     }
+}
+
+impl JxlEncoder {
+    fn into_native_job(self) -> Result<jxl_encoder::codec::JxlEncodeJob, At<zencodec::CodecError>> {
+        let mut config = self.mode.native_codec_config();
+        if let Some(request @ Effort::Adaptive(_)) = self.effort_request {
+            config = config.try_with_effort(request).map_err(|error| {
+                zencodec::CodecError::of(whereat::at!(JxlError::InvalidInput(error.to_string())))
+            })?;
+        }
+        let mut job = config.job();
+        if let Some(limits) = self.limits {
+            job = job.with_limits(limits);
+        }
+        if let Some(pulse) = self.pulse {
+            job = job.with_pulse(pulse);
+        }
+        if let Some(metadata) = self.metadata {
+            job = job.with_unfiltered_metadata(metadata);
+        }
+        if let Some(gain_map) = self.gain_map {
+            job = job.with_gain_map_payload(Arc::unwrap_or_clone(gain_map).jhgm_payload);
+        }
+        job.try_set_policy(self.policy).map_err(|operation| {
+            zencodec::CodecError::of(whereat::at!(JxlError::UnsupportedOperation(operation)))
+        })?;
+        Ok(job)
+    }
+}
+
+fn map_native_job_error(error: At<JxlJobError>) -> At<zencodec::CodecError> {
+    error.map_error(|error| {
+        let error = match error {
+            JxlJobError::Native(error) => JxlError::Encode(error),
+            JxlJobError::InvalidInput(message) => JxlError::InvalidInput(message),
+            JxlJobError::InvalidState(message) => JxlError::InvalidState(message),
+            JxlJobError::Limit(error) => JxlError::LimitExceeded(error.to_string(), error.kind()),
+            JxlJobError::Unsupported(operation) => JxlError::UnsupportedOperation(operation),
+            JxlJobError::Stopped(reason) => JxlError::Cancelled(reason),
+            JxlJobError::Buffer(error) => JxlError::OutOfMemory(error.to_string()),
+            other => {
+                return zencodec::CodecError::from_native(other).with_codec(Some("zenjxl"));
+            }
+        };
+        zencodec::CodecError::from_native(error)
+    })
 }
 
 impl zencodec::encode::RowEncoder for JxlRowEncoder {

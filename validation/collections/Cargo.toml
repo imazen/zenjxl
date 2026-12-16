@@ -16,7 +16,7 @@ codec-corpus = "1.1.0"
 bytemuck = { version = "1.25.2", default-features = false }
 
 [patch.crates-io]
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "10ef313f0049076ee6a84769c03acbd50abb0606" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "34427c0d7a7a9533d39fc00f3a5278f3ee74339b" }
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "4e4c91f54471747216143edce9cbff2e92a24cc0" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
