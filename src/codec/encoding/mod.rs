@@ -3,7 +3,7 @@ use alloc::borrow::Cow;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use jxl_encoder::codec::JxlJobError;
-use jxl_encoder::{AnimationFrame, AnimationParams, LosslessConfig, LossyConfig, PixelLayout};
+use jxl_encoder::{LosslessConfig, LossyConfig, PixelLayout};
 use zencodec::encode::{
     DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
     EffortSupport, EncodeCapabilities, EncodeDeclaration, EncodeJob as _, EncodeOutput,
@@ -1120,10 +1120,13 @@ impl zencodec::encode::EncodeJob for JxlEncodeJob {
 
     fn animation_frame_encoder(self) -> Result<JxlAnimationFrameEncoder, At<zencodec::CodecError>> {
         let loop_count = self.loop_count;
-        Ok(JxlAnimationFrameEncoder::from_encoder(
-            zencodec::encode::EncodeJob::encoder(self)?,
-            loop_count,
-        ))
+        let encoder = zencodec::encode::EncodeJob::encoder(self)?;
+        encoder
+            .into_native_job()?
+            .with_loop_count(loop_count)
+            .animation_frame_encoder()
+            .map(|native| JxlAnimationFrameEncoder { native })
+            .map_err(map_native_job_error)
     }
 }
 
