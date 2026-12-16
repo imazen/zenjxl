@@ -117,6 +117,7 @@ feature-check:
     cargo test --no-default-features --features zencodec
     cargo test --no-default-features --features decode
     cargo test --no-default-features --features encode
+    cargo test --no-default-features --features encode,zencodec --test encode_estimates
     cargo test --all-features
 
 # Clippy all feature permutations
