@@ -206,5 +206,7 @@ pub use jxl_encoder::api::EncoderStrategy;
 #[cfg(feature = "__expert")]
 pub use jxl_encoder::ValidationError as JxlValidationError;
 
-#[cfg(feature = "metadata-rewrite")]
+#[cfg(all(feature = "metadata-rewrite", feature = "decode"))]
+pub use jxl::metadata;
+#[cfg(all(feature = "metadata-rewrite", not(feature = "decode")))]
 pub mod metadata;
