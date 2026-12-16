@@ -921,10 +921,7 @@ impl zencodec::encode::EncoderConfig for JxlEncoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        // Read path + effort off the resolved mode — the same
-        // `LossyConfig`/`LosslessConfig` the encode consumes (rebuilt by
-        // every setter, so it already reflects quality→distance
-        // calibration, effort clamping, and upstream defaults).
+        // Read path and effort from the native config the encoder will use.
         let pixels = image
             .pixels()
             .saturating_mul(u64::from(image.frame_count()));
@@ -933,26 +930,36 @@ impl zencodec::encode::EncoderConfig for JxlEncoderConfig {
             .for_pixels(self.effort_request, pixels)
             .native_effort();
         let is_lossless = self.lossless;
-        let descriptor = image.pixel_format();
-        let input_bpp = descriptor.layout().bytes_per_pixel() as u8;
-        let has_alpha = descriptor.layout().order().has_alpha_slot();
+        let layout = image.pixel_format().layout();
+        let input_bpp = match (layout.order(), layout.sample()) {
+            (ChannelOrder::Rgbx | ChannelOrder::Bgrx, SampleType::U8) => 3,
+            _ => layout.bytes_per_pixel() as u8,
+        };
         match jxl_encoder::estimate_encode(
             image.width(),
             image.height(),
             input_bpp,
-            has_alpha,
+            layout.order().has_alpha_slot(),
             is_lossless,
             effort,
         ) {
             Some(e) => {
                 let ti = jxl_encoder::encode_threading_info(is_lossless, effort);
-                let threading = if ti.parallel {
+                let threading = if cfg!(feature = "parallel") && ti.parallel {
                     ThreadingInformation::parallel(ti.max_useful_threads)
                 } else {
                     ThreadingInformation::SERIAL
                 };
-                ResourceEstimate::new(e.peak_memory_bytes, e.time_ms as u64)
-                    .with_peak_memory_bytes_max(e.peak_memory_bytes_max)
+                // Animation retains the packed frame buffers and deducts them
+                // from the cap before native per-frame admission.
+                let retained = if image.frame_count() > 1 {
+                    pixels.saturating_mul(u64::from(input_bpp))
+                } else {
+                    0
+                };
+                let wall_ms = (f64::from(e.time_ms) * f64::from(image.frame_count())) as u64;
+                ResourceEstimate::new(e.peak_memory_bytes.saturating_add(retained), wall_ms)
+                    .with_peak_memory_bytes_max(e.peak_memory_bytes_max.saturating_add(retained))
                     .with_threading(threading)
                     .at_cores(compute.cores())
             }
