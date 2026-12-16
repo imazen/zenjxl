@@ -112,6 +112,13 @@ pub use codec::{
     JxlEncoderConfig, JxlRowEncoder,
 };
 
+/// Native zencodec decode jobs, including incremental and animation entry points.
+#[cfg(all(feature = "decode", feature = "zencodec"))]
+pub use jxl::codec as native_decoder;
+/// Native zencodec encode jobs, including still, row and animation entry points.
+#[cfg(all(feature = "encode", feature = "zencodec"))]
+pub use jxl_encoder::codec as native_encoder;
+
 // Resolved-plan introspection (JxlEncoderConfig::resolve_plan). Same
 // stability caveat as everything behind `__expert`.
 #[cfg(all(feature = "zencodec", feature = "encode", feature = "__expert"))]
@@ -129,7 +136,8 @@ pub use jxl::api::JxlCodestreamLevel;
 // Re-export encoder config types for callers.
 #[cfg(feature = "encode")]
 pub use jxl_encoder::{
-    EncodeAdmission, LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode, ResolvedEncodeJob,
+    AdaptiveControl, AdaptiveOptions, AdaptiveStats, AdaptiveTiming, EncodeAdmission,
+    LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode, ResolvedEncodeJob,
     SizeTargetOutcome,
 };
 
