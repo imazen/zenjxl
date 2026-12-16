@@ -1413,7 +1413,7 @@ impl JxlDecoder<'_> {
                         let result = finish_decoded_frame(
                             final_decoder,
                             &mut input,
-                            Some((&self.data, trailing_options)),
+                            Some((&self.data, trailing_options, Some(admission))),
                             buf,
                             meta,
                             None,
