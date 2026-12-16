@@ -47,7 +47,7 @@ zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 [patch.crates-io]
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "19ab3dc83e6399c21857827b808189f08c1dcff4" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "02a1653a5577902c37d7736f694e6babf87c565c" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
@@ -121,7 +121,7 @@ __expert = ["encode", "jxl-encoder/__expert", "dep:imgref"]
 # adapter's OrientationHint baking (`orient::apply_orientation`) and zenmeta
 # for ISO 21496-1 jhgm gain-map parsing; zencodec itself is a non-optional dep,
 # so this flag only toggles the trait-impl code.
-zencodec = ["dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
+zencodec = ["jxl-encoder?/zencodec", "dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
 # Native HDR reconstruction for `GainMapRender::ReconstructHdr` (zencodec
 # adapter): SDR-base jhgm bundles get the gain map applied via
 # zenpixels-convert (`gainmap` feature) into linear f32/f16 output + CLL/MDCV

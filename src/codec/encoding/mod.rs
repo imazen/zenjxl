@@ -12,7 +12,7 @@ use zencodec::estimate::ImageCharacteristics;
 
 mod operating_point;
 pub use operating_point::JxlCustomParams;
-use operating_point::{native_decode_level, native_for_pixels};
+use operating_point::{encode_mode, native_decode_level, native_for_pixels};
 use zencodec::{Metadata, ResourceLimits, UnsupportedOperation};
 use zenpixels::{
     ChannelOrder, ColorSpace, HdrMetadata, PixelView, SampleLayout, SampleType, Transfer,
@@ -920,8 +920,6 @@ impl zencodec::encode::EncoderConfig for JxlEncoderConfig {
         image: &zencodec::estimate::ImageCharacteristics,
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
-        use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        // Read path and effort from the native config the encoder will use.
         let pixels = image
             .pixels()
             .saturating_mul(u64::from(image.frame_count()));
@@ -929,42 +927,34 @@ impl zencodec::encode::EncoderConfig for JxlEncoderConfig {
             .mode
             .for_pixels(self.effort_request, pixels)
             .native_effort();
-        let is_lossless = self.lossless;
-        let layout = image.pixel_format().layout();
-        let input_bpp = match (layout.order(), layout.sample()) {
-            (ChannelOrder::Rgbx | ChannelOrder::Bgrx, SampleType::U8) => 3,
-            _ => layout.bytes_per_pixel() as u8,
+        let format = image.pixel_format();
+        let packed;
+        let image = if format.layout().sample() == SampleType::U8
+            && matches!(
+                format.layout().order(),
+                ChannelOrder::Rgbx | ChannelOrder::Bgrx
+            )
+            && let Ok(format) =
+                format.with_layout_adapting_alpha(SampleLayout::RGB8, zenpixels::AlphaMode::None)
+        {
+            // The facade packs away X before handing the frames to native encode.
+            packed = zencodec::estimate::ImageCharacteristics::new(
+                image.width(),
+                image.height(),
+                format,
+            )
+            .with_frame_count(image.frame_count());
+            &packed
+        } else {
+            image
         };
-        match jxl_encoder::estimate_encode(
-            image.width(),
-            image.height(),
-            input_bpp,
-            layout.order().has_alpha_slot(),
-            is_lossless,
+        jxl_encoder::codec::estimate_resources(
+            encode_mode(self.lossless),
             effort,
-        ) {
-            Some(e) => {
-                let ti = jxl_encoder::encode_threading_info(is_lossless, effort);
-                let threading = if cfg!(feature = "parallel") && ti.parallel {
-                    ThreadingInformation::parallel(ti.max_useful_threads)
-                } else {
-                    ThreadingInformation::SERIAL
-                };
-                // Animation retains the packed frame buffers and deducts them
-                // from the cap before native per-frame admission.
-                let retained = if image.frame_count() > 1 {
-                    pixels.saturating_mul(u64::from(input_bpp))
-                } else {
-                    0
-                };
-                let wall_ms = (f64::from(e.time_ms) * f64::from(image.frame_count())) as u64;
-                ResourceEstimate::new(e.peak_memory_bytes.saturating_add(retained), wall_ms)
-                    .with_peak_memory_bytes_max(e.peak_memory_bytes_max.saturating_add(retained))
-                    .with_threading(threading)
-                    .at_cores(compute.cores())
-            }
-            None => ResourceEstimate::conservative(image).at_cores(compute.cores()),
-        }
+            image,
+            compute,
+            zencodec::ThreadingPolicy::Parallel,
+        )
     }
 
     fn job(self) -> JxlEncodeJob {

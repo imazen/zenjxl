@@ -53,6 +53,13 @@ fn effort_support_uses_discrete_native_presets() {
                 step.native_effort()
             );
         }
+        let matching = EncodeParams::new()
+            .with_effort(Effort::Fixed(0.0))
+            .with_custom(JxlCustomParams::new().with_effort(1));
+        let point = template
+            .try_resolve_operating_point_with(&matching, &image)
+            .unwrap();
+        assert_eq!(point.effective_native_effort(), Some(1));
         for effort in [
             Effort::Fixed(f32::NAN),
             Effort::Adaptive(-1.0),
@@ -589,4 +596,17 @@ fn adaptive_animation_matches_the_resolved_native_effort() {
         frames.finish(None).unwrap().into_vec()
     };
     assert_eq!(encode(adaptive), encode(fixed));
+}
+
+#[cfg(feature = "butteraugli-loop")]
+#[test]
+fn switching_to_lossless_keeps_the_existing_native_effort_clamp() {
+    let config = JxlEncoderConfig::new()
+        .try_with_effort(Effort::CodecSpecific(13))
+        .unwrap()
+        .with_fidelity(Fidelity::Lossless);
+    let image = ImageCharacteristics::new(32, 32, PixelFormat::RGB8_SRGB);
+    let point = config.try_resolve_operating_point(&image).unwrap();
+    assert_eq!(point.requested_effort(), Some(Effort::CodecSpecific(13)));
+    assert_eq!(point.effective_effort(), Some(Effort::CodecSpecific(12)));
 }

@@ -4,7 +4,8 @@ use super::{JxlEncMode, JxlEncoderConfig, default_pixel_color, strip_diffuse_whi
 use crate::resolved_state::{ResolvedState, float_bits, gaborish};
 use alloc::{borrow::Cow, vec::Vec};
 use core::hash::Hasher;
-use jxl_encoder::{ProgressiveMode, calibrated_jxl_quality, quality_to_distance};
+use jxl_encoder::codec::resolve_effort;
+use jxl_encoder::{EncodeMode, ProgressiveMode, calibrated_jxl_quality, quality_to_distance};
 use zencodec::ImageFormat;
 use zencodec::encode::{
     ConflictPolicy, ConflictResolution, CustomCodecParams, CustomParamsError, DecodeComplexity,
@@ -16,12 +17,6 @@ use zencodec::estimate::{ContentClass, ImageCharacteristics};
 
 const PRACTICAL: [i32; 2] = [1, 10];
 const ARCHIVAL: f32 = 1.5;
-const LOSSLESS_MAX: i32 = 12;
-const LOSSY_MAX: i32 = if cfg!(feature = "butteraugli-loop") {
-    13
-} else {
-    12
-};
 
 /// Native JPEG XL overrides for [`EncodeParams`].
 ///
@@ -170,16 +165,19 @@ impl CustomCodecParams for JxlCustomParams {
     }
 }
 
-fn max_effort(lossless: bool) -> i32 {
-    if lossless { LOSSLESS_MAX } else { LOSSY_MAX }
+pub(super) fn encode_mode(lossless: bool) -> EncodeMode {
+    if lossless {
+        EncodeMode::Lossless
+    } else {
+        EncodeMode::Lossy
+    }
 }
 
-fn from_level(level: f32, lossless: bool) -> i32 {
-    if level > 1.0 {
-        Effort::map_level_to_range((level - 1.0) / (ARCHIVAL - 1.0), [10, max_effort(lossless)])
-    } else {
-        Effort::map_level_to_range(level, PRACTICAL)
-    }
+fn max_effort(lossless: bool) -> i32 {
+    i32::from(
+        resolve_effort(encode_mode(lossless), Effort::ARCHIVAL, 1)
+            .expect("archival effort is supported in both JXL modes"),
+    )
 }
 
 fn to_level(native: i32, lossless: bool) -> f32 {
@@ -191,16 +189,13 @@ fn to_level(native: i32, lossless: bool) -> f32 {
 }
 
 pub(super) fn native_for_pixels(effort: Effort, pixels: u64, lossless: bool) -> Option<u8> {
-    match effort {
-        Effort::Fixed(level) => Some(from_level(level, lossless) as u8),
-        Effort::Adaptive(base) => Some(from_level(
-            // The shared curve caps adaptive results at practical effort.
-            Effort::adaptive_level_for_pixels(base, pixels),
-            lossless,
-        ) as u8),
-        Effort::CodecSpecific(native) => Some(native.clamp(1, max_effort(lossless)) as u8),
-        _ => None,
-    }
+    let effort = if let Effort::CodecSpecific(native) = effort {
+        // A fidelity change can carry a native effort from the other mode.
+        Effort::CodecSpecific(native.clamp(1, max_effort(lossless)))
+    } else {
+        effort
+    };
+    resolve_effort(encode_mode(lossless), effort, pixels).ok()
 }
 
 pub(super) fn native_decode_level(tier: DecodeComplexity) -> Result<u8, DecodeComplexityError> {
@@ -251,15 +246,7 @@ impl JxlEncoderConfig {
     }
 
     pub(super) fn check_native_effort(&self, effort: Effort) -> Result<(), EffortError> {
-        effort.validate()?;
-        match effort {
-            Effort::Fixed(level) if level <= ARCHIVAL => Ok(()),
-            Effort::Adaptive(base) if base <= 1.0 => Ok(()),
-            Effort::CodecSpecific(effort) if (1..=max_effort(self.lossless)).contains(&effort) => {
-                Ok(())
-            }
-            _ => Err(EffortError::Unsupported),
-        }
+        resolve_effort(encode_mode(self.lossless), effort, 1).map(|_| ())
     }
 
     pub(super) fn decode_options(&self) -> Cow<'static, [DecodeComplexityOption]> {
@@ -503,7 +490,12 @@ impl JxlEncoderConfig {
             let keep_native = match effort {
                 None => true,
                 Some(Effort::CodecSpecific(n)) if n == native => false,
-                Some(Effort::Fixed(level)) if from_level(level, self.lossless) == native => false,
+                Some(request @ Effort::Fixed(_))
+                    if native_for_pixels(request, 1, self.lossless).map(i32::from)
+                        == Some(native) =>
+                {
+                    false
+                }
                 Some(_) => use_custom(
                     policy,
                     Work,
