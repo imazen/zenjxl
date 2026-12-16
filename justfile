@@ -107,8 +107,13 @@ sweep-validate:
     cargo run --release --example sweep_validate --features __expert,zencodec -- \
         --out "benchmarks/sweep_validate_jxl_$(date +%F).tsv"
 
+# Check normal dependency closures before compiling the feature permutations.
+facade-feature-contract:
+    bash scripts/check-facade-features.sh
+
 # Test feature permutations (requires local path deps for encode/decode)
 feature-check:
+    just facade-feature-contract
     cargo check --no-default-features
     cargo check --no-default-features --features zencodec
     cargo check --no-default-features --features decode
