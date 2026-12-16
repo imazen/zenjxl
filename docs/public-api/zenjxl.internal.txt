@@ -16,7 +16,7 @@
 #   struct fields                              74
 #   enum variants                              17
 #   re-exports                                 11
-#   trait roster entries (type × trait)        51
+#   trait roster entries (type × trait)        48
 #   auto-trait-complete types                  19
 #
 # per-module pub lines:
@@ -238,7 +238,7 @@ pub sweep::SweepPlan::q_coarsenings: u32
 pub sweep::SweepVariant::Lossless(sweep::LosslessVariant)
 pub sweep::SweepVariant::Lossy(sweep::LossyVariant)
 
-## trait impls (25 types)
+## trait impls (22 types)
 
 DistanceSource: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 JxlEncodePlan: Clone, Debug
@@ -247,9 +247,6 @@ LosslessPlan: Clone, Debug
 LossyPlan: Clone, Debug
 ValidationError: From<jxl_encoder::validation::ValidationError>
 collection::JxlCollectionConfig: TrivialClone
-jpeg_lossy::InferredMetric: TrivialClone
-jpeg_lossy::JpegRecompressMethod: TrivialClone
-jpeg_lossy::QualityTarget: TrivialClone
 sweep::AlphaCoding: Clone, Copy, Debug, PartialEq, TrivialClone
 sweep::BuiltConfig: Clone, Debug
 sweep::DroppedAxis: Clone, Debug
