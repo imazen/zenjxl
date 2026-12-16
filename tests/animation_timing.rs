@@ -620,3 +620,38 @@ fn f32_transfer_layouts_encode_pq_hlg_and_bt709_and_reject_srgb() {
             .is_err()
     );
 }
+
+#[test]
+fn out_of_grid_hdr_metadata_keeps_the_facade_error_and_allows_retry() {
+    use zenjxl::JxlError;
+    use zenpixels::{HdrMetadata, PixelFormat, PixelView, hdr::MasteringDisplay};
+
+    let data = [17, 19, 23].repeat(8 * 8);
+    let format = PixelFormat::RGB8_SRGB;
+    let valid = PixelView::new(&data, 8, 8, 24, &format).unwrap();
+    let mastering = MasteringDisplay::new(
+        [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]],
+        [0.3127, 0.3290],
+        500_000.0,
+        0.0,
+    );
+    let invalid = valid
+        .clone()
+        .with_hdr(HdrMetadata::new(None, Some(mastering)));
+    let config = JxlEncoderConfig::new().with_fidelity(Fidelity::Lossless);
+    let still_error = config.clone().job().encode(invalid.clone()).unwrap_err();
+    let mut animation = config.job().animation_frame_encoder().unwrap();
+    let duration = FrameDuration::from_millis(40);
+    let animation_error = animation
+        .push_frame_exact(invalid, duration, None)
+        .unwrap_err();
+    for error in [still_error, animation_error] {
+        assert!(matches!(
+            zencodec::find_cause::<JxlError>(&error),
+            Some(JxlError::InvalidInput(message))
+                if message == "HDR mastering display is outside the hCdR grid"
+        ));
+    }
+    animation.push_frame_exact(valid, duration, None).unwrap();
+    assert!(!animation.finish(None).unwrap().data().is_empty());
+}
