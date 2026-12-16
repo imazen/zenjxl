@@ -166,3 +166,43 @@ fn animation_estimate_includes_retained_frames() {
         encode(animation_cap, config).unwrap().data()
     );
 }
+
+#[test]
+fn native_still_admission_preserves_the_facade_result() {
+    use zenjxl::{EncodeAdmission, LosslessConfig, PixelLayout, ResolvedEncodeJob};
+
+    let (width, height) = (259, 263);
+    let pixels = rgb(width, height, 0);
+    let memory_cap = 31_186_941;
+    let native_limits = jxl_encoder::Limits::new().with_max_memory_bytes(memory_cap);
+    let native = LosslessConfig::new().with_effort(7).with_threads(1);
+    let resolved: ResolvedEncodeJob<'_> = native
+        .encode_request(width, height, PixelLayout::Rgb8)
+        .with_limits(&native_limits)
+        .resolve()
+        .unwrap();
+    let admission: EncodeAdmission = *resolved.admission();
+    assert_eq!(admission.dimensions(), (width, height));
+    assert_eq!(admission.effort(), 7);
+    assert_eq!(admission.requested_threads(), 1);
+    assert_eq!(admission.effective_threads(), 1);
+    assert_eq!(admission.memory_cap(), memory_cap);
+    assert!(admission.uses_sectioned_tree_estimate());
+    let bound = resolved.encode(&pixels).unwrap();
+    assert_eq!(
+        bound.stats().estimated_peak_bytes(),
+        admission.estimated_peak_bytes()
+    );
+
+    let facade = JxlEncoderConfig::new()
+        .with_fidelity(Fidelity::Lossless)
+        .try_with_effort(Effort::CodecSpecific(7))
+        .unwrap();
+    let format = PixelFormat::RGB8_SRGB;
+    let view = PixelView::new(&pixels, width, height, width as usize * 3, &format).unwrap();
+    let limits = ResourceLimits::none()
+        .with_threading(ThreadingPolicy::Sequential)
+        .with_max_memory(memory_cap);
+    let encoded = facade.job().with_limits(limits).encode(view).unwrap();
+    assert_eq!(encoded.data(), bound.data().unwrap());
+}
