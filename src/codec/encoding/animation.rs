@@ -260,32 +260,15 @@ impl JxlAnimationFrameEncoder {
             // Atomically validate first-frame color signaling and HDR envelope
             // before mutating encoder state or allocating frame storage.
             if self.pixel_data.is_empty() {
-                let prev_color = self.encoder.pixels_color.replace(desc.color().clone());
-                let prev_origin = self.encoder.pixels_origin.clone();
-                let prev_hdr = self.encoder.pixels_hdr.clone();
-                self.encoder.pixels_origin = pixels.origin().cloned();
-                self.encoder.pixels_hdr = pixels.hdr();
-                let color_check = self.encoder.resolve_jxl_color(layout).map(|_| ());
-                let hdr = self.encoder.metadata.as_ref().map_or_else(
-                    || self.encoder.pixels_hdr.clone(),
-                    |meta| {
-                        HdrMetadata::new(
-                            meta.content_light_level
-                                .or(self.encoder.pixels_hdr.content_light_level),
-                            meta.mastering_display.or(self.encoder.pixels_hdr.mastering),
-                        )
-                    },
-                );
-                let hdr_ok = crate::hdr::encode(hdr).is_some();
-                if color_check.is_err() || !hdr_ok {
-                    self.encoder.pixels_color = prev_color;
-                    self.encoder.pixels_origin = prev_origin;
-                    self.encoder.pixels_hdr = prev_hdr;
-                    color_check?;
-                    return Err(whereat::at!(JxlError::InvalidInput(
-                        "HDR mastering display is outside the hCdR grid".into(),
-                    )));
-                }
+                jxl_encoder::codec::prepare_pixel_metadata(
+                    layout,
+                    desc.color(),
+                    pixels.origin(),
+                    self.encoder.metadata.as_ref(),
+                    pixels.hdr(),
+                    self.encoder.policy,
+                )
+                .map_err(JxlEncoder::map_native_input_error)?;
             }
 
             let frame_bytes_usize = usize::try_from(frame_bytes).map_err(|_| {
@@ -449,8 +432,9 @@ impl zencodec::encode::AnimationFrameEncoder for JxlAnimationFrameEncoder {
 
             // Calling `finish()` before any frames were pushed is an
             // out-of-sequence call, not a bad parameter value.
-            let layout = self
+            let (layout, format) = self
                 .layout
+                .zip(self.first_format.as_ref())
                 .ok_or_else(|| whereat::at!(JxlError::InvalidState("no frames pushed".into())))?;
 
             let animation = AnimationParams {
@@ -477,29 +461,16 @@ impl zencodec::encode::AnimationFrameEncoder for JxlAnimationFrameEncoder {
             }
             let jxl_limits = to_jxl_encode_limits(&remaining_limits);
 
-            let carrier = self.encoder.resolve_jxl_color(layout)?;
-            let icc = match &carrier {
-                JxlColorCarrier::Icc(icc) => Some(icc.as_ref()),
-                _ => None,
-            };
-            let hdr = self.encoder.metadata.as_ref().map_or_else(
-                || self.encoder.pixels_hdr.clone(),
-                |meta| {
-                    HdrMetadata::new(
-                        meta.content_light_level
-                            .or(self.encoder.pixels_hdr.content_light_level),
-                        meta.mastering_display.or(self.encoder.pixels_hdr.mastering),
-                    )
-                },
-            );
-            let (hdr_bytes, hdr_len) = crate::hdr::encode(hdr.clone()).ok_or_else(|| {
-                whereat::at!(JxlError::InvalidInput(
-                    "HDR mastering display is outside the hCdR grid".into()
-                ))
-            })?;
-            let jxl_meta = self
-                .encoder
-                .build_jxl_metadata(icc, &hdr_bytes[..hdr_len], hdr);
+            let prepared = jxl_encoder::codec::prepare_pixel_metadata(
+                layout,
+                format.color(),
+                self.first_origin.as_ref(),
+                self.encoder.metadata.as_ref(),
+                self.first_hdr.clone(),
+                self.encoder.policy,
+            )
+            .map_err(JxlEncoder::map_native_input_error)?;
+            let jxl_meta = prepared.metadata();
 
             let total_pixels = (u64::from(self.width) * u64::from(self.height))
                 .saturating_mul(self.frames.len() as u64);
@@ -509,7 +480,7 @@ impl zencodec::encode::AnimationFrameEncoder for JxlAnimationFrameEncoder {
                 .for_pixels(self.encoder.effort_request, total_pixels);
             let encode_req =
                 |req: jxl_encoder::EncodeRequest<'_>| -> Result<Vec<u8>, At<JxlError>> {
-                    let req = if let JxlColorCarrier::Native(encoding) = &carrier {
+                    let req = if let Some(encoding) = prepared.color_encoding() {
                         req.with_color_encoding(encoding.clone())
                     } else {
                         req

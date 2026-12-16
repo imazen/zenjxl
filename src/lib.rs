@@ -52,7 +52,7 @@ pub mod collection;
 #[cfg(feature = "decode")]
 mod decode;
 mod error;
-#[cfg(any(feature = "decode", all(feature = "encode", feature = "zencodec")))]
+#[cfg(feature = "decode")]
 mod hdr;
 #[cfg(all(feature = "zencodec", feature = "decode"))]
 mod incremental;

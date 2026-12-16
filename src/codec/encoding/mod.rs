@@ -1174,59 +1174,7 @@ impl JxlEncoder {
 
     /// Map a PixelFormat to the jxl-encoder PixelLayout.
     fn descriptor_to_layout(desc: &PixelFormat) -> Result<PixelLayout, At<JxlError>> {
-        if !desc.layout().packing().is_full() {
-            return Err(whereat::at!(JxlError::UnsupportedOperation(
-                UnsupportedOperation::PixelFormat
-            )));
-        }
-        let layout = desc.layout().order();
-        let ct = desc.layout().sample();
-        match (layout, ct) {
-            // U8
-            (ChannelOrder::Rgb, SampleType::U8) => Ok(PixelLayout::Rgb8),
-            (ChannelOrder::Rgba, SampleType::U8) => Ok(PixelLayout::Rgba8),
-            (ChannelOrder::Bgra, SampleType::U8) => Ok(PixelLayout::Bgra8),
-            (ChannelOrder::Gray, SampleType::U8) => Ok(PixelLayout::Gray8),
-            (ChannelOrder::GrayAlpha, SampleType::U8) => Ok(PixelLayout::GrayAlpha8),
-            // U16
-            (ChannelOrder::Rgb, SampleType::U16) => Ok(PixelLayout::Rgb16),
-            (ChannelOrder::Rgba, SampleType::U16) => Ok(PixelLayout::Rgba16),
-            (ChannelOrder::Gray, SampleType::U16) => Ok(PixelLayout::Gray16),
-            (ChannelOrder::GrayAlpha, SampleType::U16) => Ok(PixelLayout::GrayAlpha16),
-            // F32: map explicit transfer functions to jxl-encoder float layouts;
-            // ICC-only color spaces (`transfer() == None`) use linear-f32 storage.
-            (ChannelOrder::Rgb, SampleType::F32) => match desc.color().transfer() {
-                Some(Transfer::Linear) | None => Ok(PixelLayout::RgbLinearF32),
-                Some(Transfer::Pq) => Ok(PixelLayout::RgbPqF32),
-                Some(Transfer::Hlg(_)) => Ok(PixelLayout::RgbHlgF32),
-                Some(Transfer::Bt709) => Ok(PixelLayout::RgbBt709F32),
-                Some(_) => Err(whereat::at!(JxlError::UnsupportedOperation(
-                    UnsupportedOperation::PixelFormat,
-                ))),
-            },
-            (ChannelOrder::Rgba, SampleType::F32) => match desc.color().transfer() {
-                Some(Transfer::Linear) | None => Ok(PixelLayout::RgbaLinearF32),
-                Some(Transfer::Pq) => Ok(PixelLayout::RgbaPqF32),
-                Some(Transfer::Hlg(_)) => Ok(PixelLayout::RgbaHlgF32),
-                Some(Transfer::Bt709) => Ok(PixelLayout::RgbaBt709F32),
-                Some(_) => Err(whereat::at!(JxlError::UnsupportedOperation(
-                    UnsupportedOperation::PixelFormat,
-                ))),
-            },
-            (ChannelOrder::Gray, SampleType::F32)
-                if matches!(desc.color().transfer(), Some(Transfer::Linear) | None) =>
-            {
-                Ok(PixelLayout::GrayLinearF32)
-            }
-            (ChannelOrder::GrayAlpha, SampleType::F32)
-                if matches!(desc.color().transfer(), Some(Transfer::Linear) | None) =>
-            {
-                Ok(PixelLayout::GrayAlphaLinearF32)
-            }
-            _ => Err(whereat::at!(JxlError::UnsupportedOperation(
-                UnsupportedOperation::PixelFormat,
-            ))),
-        }
+        jxl_encoder::codec::pixel_layout(desc).map_err(Self::map_native_input_error)
     }
 }
 
@@ -1253,213 +1201,41 @@ fn strip_diffuse_white(color: &mut ColorSpace) {
     }
 }
 
-enum JxlColorCarrier<'a> {
-    Default,
-    Native(jxl_encoder::ColorEncoding),
-    Icc(Cow<'a, [u8]>),
-}
-
 impl JxlEncoder {
-    fn build_jxl_metadata<'a>(
-        &'a self,
-        icc: Option<&'a [u8]>,
-        hdr_payload: &'a [u8],
-        hdr: HdrMetadata,
-    ) -> jxl_encoder::ImageMetadata<'a> {
-        let mut metadata = jxl_encoder::ImageMetadata::new();
-        if let Some(icc) = icc {
-            metadata = metadata.with_icc_profile(icc);
-        }
-        if let Some(meta) = &self.metadata {
-            metadata = metadata.with_orientation(meta.orientation);
-            if let Some(exif) = &meta.exif {
-                metadata = metadata.with_exif(exif.strip_prefix(b"Exif\0\0").unwrap_or(exif));
-            }
-            if let Some(xmp) = &meta.xmp {
-                metadata = metadata.with_xmp(xmp);
-            }
-        }
-        if !hdr_payload.is_empty() {
-            metadata = metadata.with_hcdr_payload(hdr_payload);
-        }
-        // JXL's native headroom and measured content levels are distinct.
-        // Legacy inputs may only carry a peak, which still drives the tone mapping.
-        if let Some(peak) = hdr.mastering.map(|m| m.max_luminance).or_else(|| {
-            hdr.content_light_level
-                .map(|cll| f32::from(cll.max_content_light_level))
-        }) && peak > 0.0
-        {
-            metadata = metadata.with_intensity_target(peak);
-        }
-        metadata
-    }
-
-    fn resolve_jxl_color(&self, layout: PixelLayout) -> Result<JxlColorCarrier<'_>, At<JxlError>> {
-        use zencodec::SourceColor;
-        use zencodec::color::{ColorEmitPolicy, IccDisposition, resolve_color_emit};
-        use zencodec::decode::ColorAuthority;
-        use zenpixels_convert::icc_profiles::SynthesizedIcc;
-
-        let gray = Self::layout_is_gray(layout);
-        let channel_count = if gray { 1 } else { 3 };
-        let mut source = SourceColor::default().with_channel_count(channel_count);
-        let metadata_icc = self.metadata.as_ref().and_then(|m| m.icc_profile.as_ref());
-        let metadata_cicp = self.metadata.as_ref().and_then(|m| m.cicp);
-        let fallback = default_pixel_color(gray, layout.is_f32());
-        let mut color = self.pixels_color.clone().unwrap_or(fallback.clone());
-        if let Some(icc) = metadata_icc {
-            source = source.with_icc_profile(icc.clone());
-        }
-        // The with_unfiltered_metadata entry point can explicitly supply the color
-        // of caller-provided bytes. Checked callers reconcile those claims upstream.
-        if let Some(cicp) = metadata_cicp {
-            if cicp.matrix_coefficients != 0 || !cicp.full_range {
-                return Err(whereat::at!(JxlError::UnsupportedOperation(
-                    UnsupportedOperation::PixelFormat,
-                )));
-            }
-            source = source
-                .with_cicp(cicp)
-                .with_color_authority(ColorAuthority::Cicp);
-        }
-        let metadata_is_provenance = self.pixels_origin.as_ref().is_some_and(|origin| {
-            metadata_cicp.is_some_and(|cicp| origin.cicp() == Some(cicp))
-                || metadata_icc.is_some_and(|icc| origin.icc() == Some(icc))
-        });
-        if !metadata_is_provenance && (metadata_cicp.is_some() || metadata_icc.is_some()) {
-            let samples = if gray {
-                SampleLayout::GRAY8
+    fn map_native_input_error(error: At<zencodec::CodecError>) -> At<JxlError> {
+        error.map_error(|error| {
+            if let Some(op) = zencodec::find_cause::<UnsupportedOperation>(&error) {
+                JxlError::UnsupportedOperation(*op)
+            } else if let Some(jxl_encoder::EncodeError::InvalidInput { message }) =
+                zencodec::find_cause::<jxl_encoder::EncodeError>(&error)
+            {
+                JxlError::InvalidInput(message.clone())
             } else {
-                SampleLayout::RGB8
-            };
-            color = zencodec::helpers::pixel_format_for_decoded_pixels(samples, &source, None)
-                .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?
-                .color()
-                .clone();
-        } else if let ColorSpace::Icc { profile, .. } = &color {
-            source = source.with_icc_profile(profile.clone());
-        }
-        strip_diffuse_white(&mut color);
-        if source.cicp.is_none() {
-            source.cicp = color.to_cicp_lossy();
-        }
-        if metadata_cicp.is_none()
-            && source.icc_profile.is_none()
-            && color.clone().with_alpha(zenpixels::AlphaMode::None) == fallback
-        {
-            return Ok(JxlColorCarrier::Default);
-        }
-
-        let plan = resolve_color_emit(
-            &source,
-            &color,
-            &JXL_ENCODE_CAPS,
-            self.policy.resolve_color(ColorEmitPolicy::Balanced),
-        )
-        .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?;
-        let color_encoding = plan
-            .cicp
-            .as_ref()
-            .and_then(Self::cicp_to_jxl_color_encoding);
-        let icc = match plan.icc {
-            IccDisposition::Drop => None,
-            IccDisposition::KeepSource => metadata_icc
-                .map(|p| Cow::Borrowed(p.as_ref()))
-                .or_else(|| source.icc_profile.as_ref().map(|p| Cow::Owned(p.to_vec()))),
-            IccDisposition::SynthesizeFrom(cicp) | IccDisposition::SynthesizeGrayFrom(cicp) => {
-                let synthesized = if gray {
-                    SynthesizedIcc::for_gray_cicp(cicp)
-                } else {
-                    SynthesizedIcc::for_cicp(cicp)
-                };
-                match synthesized {
-                    SynthesizedIcc::Profile(profile) => Some(profile),
-                    SynthesizedIcc::NotNeeded => None,
-                    _ => {
-                        return Err(whereat::at!(JxlError::UnsupportedOperation(
-                            UnsupportedOperation::MetadataRetention,
-                        )));
-                    }
-                }
+                JxlError::InvalidInput(error.to_string())
             }
-            _ => {
-                return Err(whereat::at!(JxlError::UnsupportedOperation(
-                    UnsupportedOperation::MetadataRetention,
-                )));
-            }
-        };
-        if let Some(icc) = icc {
-            Ok(JxlColorCarrier::Icc(icc))
-        } else if let Some(encoding) = color_encoding {
-            Ok(JxlColorCarrier::Native(encoding))
-        } else if color.with_alpha(zenpixels::AlphaMode::None) == fallback {
-            Ok(JxlColorCarrier::Default)
-        } else {
-            Err(whereat::at!(JxlError::UnsupportedOperation(
-                UnsupportedOperation::PixelFormat,
-            )))
-        }
-    }
-
-    /// Whether a pixel layout is grayscale (CICP is RGB-centric and must be
-    /// suppressed for gray so [`resolve_jxl_color`](Self::resolve_jxl_color)
-    /// keeps the ICC instead of emitting an RGB color description).
-    fn layout_is_gray(layout: PixelLayout) -> bool {
-        matches!(
-            layout,
-            PixelLayout::Gray8
-                | PixelLayout::Gray16
-                | PixelLayout::GrayLinearF32
-                | PixelLayout::GrayLinearF16
-                | PixelLayout::GrayAlpha8
-                | PixelLayout::GrayAlpha16
-                | PixelLayout::GrayAlphaLinearF32
-                | PixelLayout::GrayAlphaLinearF16
-        )
-    }
-
-    /// Map a CICP color description to a jxl-encoder enum [`ColorEncoding`],
-    /// when the primaries and transfer are both expressible in JXL's enums
-    /// (else `None` → keep the ICC). Rendering intent defaults to Perceptual
-    /// (CICP carries none); `want_icc = false` (the enum is authoritative).
-    fn cicp_to_jxl_color_encoding(cicp: &zencodec::Cicp) -> Option<jxl_encoder::ColorEncoding> {
-        // jxl-encoder 0.4.0 (#76) privatized `headers`; the color-encoding
-        // enums live on the supported crate-root surface.
-        use jxl_encoder::{
-            ColorEncoding, ColorSpace, Primaries, RenderingIntent, TransferFunction, WhitePoint,
-        };
-        let primaries = match cicp.color_primaries {
-            1 => Primaries::Srgb,
-            9 => Primaries::Bt2100,
-            11 | 12 => Primaries::P3,
-            _ => return None,
-        };
-        let transfer_function = match cicp.transfer_characteristics {
-            1 => TransferFunction::Bt709,
-            8 => TransferFunction::Linear,
-            13 => TransferFunction::Srgb,
-            16 => TransferFunction::Pq,
-            17 => TransferFunction::Dci,
-            18 => TransferFunction::Hlg,
-            _ => return None,
-        };
-        // CICP primaries 11 = DCI-P3 (DCI white); 12 = Display-P3 (D65).
-        let white_point = if cicp.color_primaries == 11 {
-            WhitePoint::Dci
-        } else {
-            WhitePoint::D65
-        };
-        Some(ColorEncoding {
-            color_space: ColorSpace::Rgb,
-            white_point,
-            custom_white_point: None,
-            primaries,
-            custom_primaries: None,
-            transfer_function,
-            rendering_intent: RenderingIntent::Relative,
-            want_icc: false,
-            gamma: None,
         })
+    }
+
+    fn prepare_pixel_metadata(
+        &self,
+        layout: PixelLayout,
+    ) -> Result<jxl_encoder::codec::PreparedPixelMetadata<'_>, At<JxlError>> {
+        let color = self
+            .pixels_color
+            .as_ref()
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| {
+                Cow::Owned(default_pixel_color(layout.is_grayscale(), layout.is_f32()))
+            });
+        jxl_encoder::codec::prepare_pixel_metadata(
+            layout,
+            &color,
+            self.pixels_origin.as_ref(),
+            self.metadata.as_ref(),
+            self.pixels_hdr.clone(),
+            self.policy,
+        )
+        .map_err(Self::map_native_input_error)
     }
 
     /// Check ResourceLimits dimension caps (max_width / max_height /
@@ -1502,27 +1278,8 @@ impl JxlEncoder {
         height: u32,
         layout: PixelLayout,
     ) -> Result<Vec<u8>, At<JxlError>> {
-        let carrier = self.resolve_jxl_color(layout)?;
-        let icc = match &carrier {
-            JxlColorCarrier::Icc(icc) => Some(icc.as_ref()),
-            _ => None,
-        };
-        let hdr = self.metadata.as_ref().map_or_else(
-            || self.pixels_hdr.clone(),
-            |meta| {
-                HdrMetadata::new(
-                    meta.content_light_level
-                        .or(self.pixels_hdr.content_light_level),
-                    meta.mastering_display.or(self.pixels_hdr.mastering),
-                )
-            },
-        );
-        let (hdr_bytes, hdr_len) = crate::hdr::encode(hdr.clone()).ok_or_else(|| {
-            whereat::at!(JxlError::InvalidInput(
-                "HDR mastering display is outside the hCdR grid".into()
-            ))
-        })?;
-        let jxl_meta = self.build_jxl_metadata(icc, &hdr_bytes[..hdr_len], hdr);
+        let prepared = self.prepare_pixel_metadata(layout)?;
+        let jxl_meta = prepared.metadata();
 
         // Thread the caller's memory budget AND allocation preference into
         // the encoder (see `to_jxl_encode_limits`). The budget drives
@@ -1534,7 +1291,7 @@ impl JxlEncoder {
         let jxl_limits = to_jxl_encode_limits(&self.limits);
 
         let encode = |req: jxl_encoder::EncodeRequest<'_>| -> Result<Vec<u8>, At<JxlError>> {
-            let req = if let JxlColorCarrier::Native(encoding) = &carrier {
+            let req = if let Some(encoding) = prepared.color_encoding() {
                 req.with_color_encoding(encoding.clone())
             } else {
                 req
