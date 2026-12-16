@@ -313,3 +313,29 @@ fn level10_preserves_stop_reasons_across_header_and_pixel_work() {
         }
     }
 }
+
+#[test]
+fn level10_probe_reads_trailing_compressed_exif() {
+    const EXIF: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0\0\0";
+    // Brotli-compressed four-byte Exif offset followed by EXIF.
+    const BROTLI: &[u8] = &[
+        0x1b, 0x11, 0x00, 0x00, 0xa4, 0x01, 0x92, 0x54, 0x10, 0x86, 0x41, 0x81, 0x00, 0x75, 0x03,
+    ];
+    let mut data = f32_still();
+    assert!(zenjxl::is_container(&data));
+    data.extend_from_slice(&(12 + BROTLI.len() as u32).to_be_bytes());
+    data.extend_from_slice(b"brobExif");
+    data.extend_from_slice(BROTLI);
+
+    let decoded = level10()
+        .job()
+        .decoder(Cow::Borrowed(&data), &[])
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(decoded.metadata().exif.as_deref(), Some(EXIF));
+    let info = zenjxl::probe_still_with_level(&data, JxlCodestreamLevel::Level10).unwrap();
+    assert_eq!((info.width, info.height), (32, 16));
+    assert_eq!(info.exif.as_deref(), Some(EXIF));
+    assert!(zenjxl::probe(&data).is_err());
+}
