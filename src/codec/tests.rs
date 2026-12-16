@@ -1177,54 +1177,46 @@ fn encode_memory_cap_delegates_to_core_estimate() {
     );
 }
 
-/// `to_jxl_encode_limits` mapping (wave-4): a `Fallible` allocation
-/// preference ALONE must produce a `jxl_encoder::Limits` with
-/// `fallible_alloc = true` (previously nothing was forwarded unless
-/// `max_memory_bytes` was also set); an explicit budget forwards
-/// `max_memory_bytes`; default `ResourceLimits` map to `None` so the
-/// core keeps its path-aware default caps.
+/// The facade forwards memory and allocation preferences independently.
 #[cfg(feature = "encode")]
 #[test]
 fn encode_limits_mapping_forwards_budget_and_alloc_preference() {
-    use super::encoding::to_jxl_encode_limits;
+    use zencodec::encode::{EncodeJob, EncoderConfig};
     use zencodec::resources::{AllocPreference, ResourceLimits};
 
-    assert!(to_jxl_encode_limits(&None).is_none());
-    assert!(
-        to_jxl_encode_limits(&Some(ResourceLimits::none())).is_none(),
-        "no budget + CodecDefault → no Limits object (core defaults apply)"
+    let native_limits = |limits: Option<ResourceLimits>| {
+        let mut job = JxlEncoderConfig::new().job();
+        if let Some(limits) = limits {
+            job = job.with_limits(limits);
+        }
+        job.encoder()
+            .unwrap()
+            .into_native_job()
+            .unwrap()
+            .resource_limits()
+    };
+    assert!(native_limits(None).is_none());
+    let default = native_limits(Some(ResourceLimits::none())).unwrap();
+    assert_eq!(default.max_memory_bytes, None);
+    assert_eq!(
+        default.prefer_fallible_allocations,
+        AllocPreference::CodecDefault
     );
 
-    let fallible_only = to_jxl_encode_limits(&Some(
-        ResourceLimits::none().with_prefer_fallible_allocations(AllocPreference::Fallible),
-    ))
-    .expect("Fallible preference alone must reach the encoder");
-    assert!(fallible_only.fallible_alloc());
-    assert_eq!(fallible_only.max_memory_bytes(), None);
-
-    let budget_only = to_jxl_encode_limits(&Some(ResourceLimits::none().with_max_memory(123_456)))
-        .expect("budget must reach the encoder");
-    assert!(!budget_only.fallible_alloc());
-    assert_eq!(budget_only.max_memory_bytes(), Some(123_456));
-
-    let both = to_jxl_encode_limits(&Some(
-        ResourceLimits::none()
-            .with_max_memory(7_000_000)
-            .with_prefer_fallible_allocations(AllocPreference::Fallible),
-    ))
-    .unwrap();
-    assert!(both.fallible_alloc());
-    assert_eq!(both.max_memory_bytes(), Some(7_000_000));
-
-    // Infallible is non-default → an explicit Limits object is built,
-    // selecting the core's infallible path (behaviourally the same as
-    // the core default — just explicit).
-    let infallible = to_jxl_encode_limits(&Some(
-        ResourceLimits::none().with_prefer_fallible_allocations(AllocPreference::Infallible),
-    ))
-    .unwrap();
-    assert!(!infallible.fallible_alloc());
-    assert_eq!(infallible.max_memory_bytes(), None);
+    for (allocation, budget) in [
+        (AllocPreference::Fallible, None),
+        (AllocPreference::CodecDefault, Some(123_456)),
+        (AllocPreference::Fallible, Some(7_000_000)),
+        (AllocPreference::Infallible, None),
+    ] {
+        let mut limits = ResourceLimits::none().with_prefer_fallible_allocations(allocation);
+        if let Some(budget) = budget {
+            limits = limits.with_max_memory(budget);
+        }
+        let attached = native_limits(Some(limits)).unwrap();
+        assert_eq!(attached.prefer_fallible_allocations, allocation);
+        assert_eq!(attached.max_memory_bytes, budget);
+    }
 }
 
 /// A moderate explicit budget admits a normal encode: the core's
