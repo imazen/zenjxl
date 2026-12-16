@@ -9,13 +9,13 @@
 
 ## summary
 #
-#   pub modules                                 3
+#   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        15
 #   pub consts/statics                          8
-#   free functions                              5
+#   free functions                              4
 #   inherent methods                           27
 #   struct fields                              10
-#   re-exports                                  7
+#   re-exports                                  8
 #   trait roster entries (type × trait)        30
 #   auto-trait-complete types                   6
 #   auto-trait exceptions                       9
@@ -24,10 +24,10 @@
 #   (root)                           53
 #   collection                       12
 #   jpeg_lossy                        9
-#   metadata                          1
 
-## items (75 lines)
+## items (74 lines)
 
+pub use metadata
 pub use native_decoder
 pub use native_encoder
 pub mod collection
@@ -54,8 +54,6 @@ pub fn jpeg_lossy::recompress_jpeg_coarsen(&[u8], f32, u8) -> core::result::Resu
 pub fn jpeg_lossy::recompress_jpeg_lossy(&[u8], jxl_encoder::jpeg::target::JpegRecompressMethod, f32, bool, &jxl_encoder::jpeg::target::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
 pub fn jpeg_lossy::recompress_jpeg_lossy_relative(&[u8], f32, bool, &jxl_encoder::jpeg::target::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
 pub fn jpeg_lossy::recompress_jpeg_lossy_target(&[u8], jxl_encoder::jpeg::target::JpegRecompressMethod, jxl_encoder::jpeg::target::QualityTarget, &jxl_encoder::jpeg::target::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
-pub mod metadata
-pub fn metadata::rewrite<'a>(&zencodec::metadata_rewrite::RewriteRequest<'a>) -> core::result::Result<zencodec::metadata_rewrite::Plan<'a>, zencodec::metadata_rewrite::Error>
 pub struct GainMapData
 pub GainMapData::jhgm_payload: alloc::vec::Vec<u8>
 pub struct JxlAnimationFrameDecoder

@@ -80,7 +80,7 @@ imgref = "1.12.3"
 # Checked image collections; separate from metadata inventory and legacy decode jobs.
 collections = ["decode", "zencodec", "dep:bytemuck"]
 # Metadata rewriting does not require pixel decoding, encoding, or inventory.
-metadata-rewrite = ["dep:zenmeta", "zenmeta/rewrite", "zenmeta/gainmap"]
+metadata-rewrite = ["dep:zenmeta", "zenmeta/rewrite", "zenmeta/gainmap", "jxl?/metadata-rewrite"]
 default = ["encode", "decode", "cms", "parallel", "threads"]
 # Container inventory is optional; ordinary metadata decode stays available.
 inventory = ["zencodec", "decode", "jxl/inventory"]
