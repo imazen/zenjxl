@@ -128,7 +128,9 @@ pub use jxl::api::JxlCodestreamLevel;
 
 // Re-export encoder config types for callers.
 #[cfg(feature = "encode")]
-pub use jxl_encoder::{LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode};
+pub use jxl_encoder::{
+    EncodeAdmission, LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode, ResolvedEncodeJob,
+};
 
 // Re-export container utilities and quality mapping. jxl-encoder 0.4.0 (#76)
 // privatized its `container` module; these three survive as crate-root

@@ -7,6 +7,11 @@
   worker count. Disable defaults and select `encode,decode,cms` for the
   previous feature set.
 
+- The `encode` feature re-exports the native `EncodeAdmission` and
+  `ResolvedEncodeJob` types for still requests. Admission reports the
+  selected workers and memory estimate used by the bound job. These
+  types require the paired encoder development revision.
+
 ### QUEUED BREAKING CHANGES
 
 - Use the paired jxl-encoder development revision for RGB8 lossless trials.
