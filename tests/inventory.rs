@@ -850,6 +850,18 @@ fn size0_and_unparseable_aux_boxes_are_rejected() {
     }
 }
 
+#[test]
+fn a_rejected_trailer_does_not_reach_a_later_unbounded_auxiliary_box() {
+    let codestream = lossless(16, 16, false);
+    let mut bytes = container(|output| {
+        bx(output, b"jxlc", &codestream);
+        bx(output, b"ftyp", b"jxl \0\0\0\0jxl ");
+    });
+    let expected = decode_meta(&bytes);
+    bx0(&mut bytes, b"jxli", &[0; 8]);
+    assert_eq!(decode_meta(&bytes), expected);
+}
+
 /// r02: a 64-bit size of 0 means "to the end of the input".
 #[test]
 fn extended_size_zero_runs_to_eof() {

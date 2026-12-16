@@ -44,34 +44,24 @@ use crate::error::JxlError;
 
 type At<E> = whereat::At<E>;
 
-/// Adapter exposing a caller-offered input slice (plus optional Level 10 ->
-/// Level 5 header replay tail) to [`jxl::api::low_level::JxlDecoderInner`] with explicit
-/// EOF signaling.
+/// Borrowed input with an explicit end-of-stream signal.
 struct StreamSliceInput<'a> {
-    prefix: &'a [u8],
-    prefix_pos: usize,
-    slice: &'a [u8],
-    slice_pos: usize,
+    remaining: &'a [u8],
+    offered: usize,
     eof: bool,
 }
 
 impl<'a> StreamSliceInput<'a> {
-    fn new(prefix: &'a [u8], slice: &'a [u8], eof: bool) -> Self {
+    fn new(slice: &'a [u8], eof: bool) -> Self {
         Self {
-            prefix,
-            prefix_pos: 0,
-            slice,
-            slice_pos: 0,
+            remaining: slice,
+            offered: slice.len(),
             eof,
         }
     }
 
-    fn prefix_consumed(&self) -> usize {
-        self.prefix_pos
-    }
-
-    fn slice_consumed(&self) -> usize {
-        self.slice_pos
+    fn consumed(&self) -> usize {
+        self.offered - self.remaining.len()
     }
 }
 
@@ -81,49 +71,15 @@ impl JxlBitstreamInput for StreamSliceInput<'_> {
     }
 
     fn available_bytes(&mut self) -> jxl::api::Result<usize> {
-        Ok((self.prefix.len() - self.prefix_pos).saturating_add(self.slice.len() - self.slice_pos))
+        self.remaining.available_bytes()
     }
 
     fn read(&mut self, bufs: &mut [&mut [u8]]) -> jxl::api::Result<usize> {
-        let mut total = 0;
-        for buf in bufs {
-            let mut dst: &mut [u8] = buf;
-            if !dst.is_empty() && self.prefix_pos < self.prefix.len() {
-                let avail = &self.prefix[self.prefix_pos..];
-                let n = dst.len().min(avail.len());
-                dst[..n].copy_from_slice(&avail[..n]);
-                self.prefix_pos += n;
-                total += n;
-                dst = &mut dst[n..];
-            }
-            if !dst.is_empty() && self.slice_pos < self.slice.len() {
-                let avail = &self.slice[self.slice_pos..];
-                let n = dst.len().min(avail.len());
-                dst[..n].copy_from_slice(&avail[..n]);
-                self.slice_pos += n;
-                total += n;
-            }
-            if self.prefix_pos == self.prefix.len() && self.slice_pos == self.slice.len() {
-                break;
-            }
-        }
-        Ok(total)
+        self.remaining.read(bufs)
     }
 
-    fn skip(&mut self, mut bytes: usize) -> jxl::api::Result<usize> {
-        let mut skipped = 0;
-        if bytes > 0 && self.prefix_pos < self.prefix.len() {
-            let n = bytes.min(self.prefix.len() - self.prefix_pos);
-            self.prefix_pos += n;
-            bytes -= n;
-            skipped += n;
-        }
-        if bytes > 0 && self.slice_pos < self.slice.len() {
-            let n = bytes.min(self.slice.len() - self.slice_pos);
-            self.slice_pos += n;
-            skipped += n;
-        }
-        Ok(skipped)
+    fn skip(&mut self, bytes: usize) -> jxl::api::Result<usize> {
+        self.remaining.skip(bytes)
     }
 }
 
@@ -161,12 +117,6 @@ pub struct JxlIncrementalDecoder {
     cursor: u64,
     need: [InputRequest; 1],
     has_need: bool,
-
-    // Bounded header prefix retained ONLY when `Level10` is active so an
-    // animated still can be replayed under Level 5 conformance.
-    header_replay_buf: Vec<u8>,
-    replay_tail: Vec<u8>,
-    replay_tail_pos: usize,
 
     // Container / trailer state sourced directly from the native box parser.
     is_container: bool,
@@ -250,9 +200,6 @@ impl JxlIncrementalDecoder {
             cursor: 0,
             need: [InputRequest::at_least(0, 1)],
             has_need: false,
-            header_replay_buf: Vec::new(),
-            replay_tail: Vec::new(),
-            replay_tail_pos: 0,
             is_container: false,
             defer_pixels_for_trailer: reconstruct_in_stored_order,
             streams_before_eof: None,
@@ -291,8 +238,6 @@ impl JxlIncrementalDecoder {
         self.core = None;
         self.pixel_storage = None;
         self.deferred_storage = None;
-        self.header_replay_buf = Vec::new();
-        self.replay_tail = Vec::new();
         self.details = None;
         Err(err)
     }
@@ -352,7 +297,6 @@ impl JxlIncrementalDecoder {
 
     fn make_options(
         &self,
-        level: JxlCodestreamLevel,
         known_len: Option<u64>,
         step_stop: Option<&dyn Stop>,
     ) -> Result<JxlDecoderOptions, At<JxlError>> {
@@ -364,7 +308,7 @@ impl JxlIncrementalDecoder {
             options = options.with_parallel(p);
         }
         let admission = HeaderAdmission {
-            mode: CodestreamAdmission::Still(level),
+            mode: CodestreamAdmission::Still(self.max_still_codestream_level),
             limits: self.limits.as_ref(),
             orientation: self.orientation,
         };
@@ -378,7 +322,7 @@ impl JxlIncrementalDecoder {
         step_stop: Option<&dyn Stop>,
     ) -> Result<(), StepError<At<zencodec::CodecError>>> {
         if self.core.is_none() {
-            match self.make_options(self.max_still_codestream_level, known_len, step_stop) {
+            match self.make_options(known_len, step_stop) {
                 Ok(options) => self.core = Some(JxlDecoderInner::new(options)),
                 Err(err) => return self.fail_jxl(err),
             }
@@ -463,16 +407,6 @@ impl JxlIncrementalDecoder {
         }
     }
 
-    fn consume_replay_prefix(&mut self, n: usize) {
-        if n > 0 {
-            self.replay_tail_pos += n;
-            if self.replay_tail_pos >= self.replay_tail.len() {
-                self.replay_tail.clear();
-                self.replay_tail_pos = 0;
-            }
-        }
-    }
-
     fn harvest_core_metadata(&mut self) {
         if let Some(core) = self.core.as_mut() {
             if let Some(exif) = core.take_exif() {
@@ -527,35 +461,6 @@ impl JxlIncrementalDecoder {
         JxlDecodeJob::apply_policy(info, &self.policy)
     }
 
-    fn replay_animated_still_at_level5(
-        &mut self,
-        known_len: Option<u64>,
-        pulse: Option<&dyn zencodec::Pulse>,
-        step_stop: Option<&dyn Stop>,
-    ) -> Result<(), StepError<At<zencodec::CodecError>>> {
-        let options = match self.make_options(JxlCodestreamLevel::Level5, known_len, step_stop) {
-            Ok(opts) => opts,
-            Err(err) => return self.fail_jxl(err),
-        };
-        let mut strict = JxlDecoderInner::new(options);
-        let mut replay = StreamSliceInput::new(&[], &self.header_replay_buf, false);
-        match Self::process_core(&mut strict, &mut replay, None, self.pulse.as_ref(), pulse) {
-            Ok(ProcessingResult::Complete { .. }) => {
-                let used = replay.slice_consumed();
-                if used < self.header_replay_buf.len() {
-                    self.replay_tail = self.header_replay_buf[used..].to_vec();
-                    self.replay_tail_pos = 0;
-                }
-                self.core = Some(strict);
-                Ok(())
-            }
-            Ok(ProcessingResult::NeedsMoreInput { .. }) => self.fail_jxl(whereat::at!(
-                JxlError::UnexpectedEof("JXL: insufficient data for Level 5 header replay".into())
-            )),
-            Err(err) => self.fail_native(err),
-        }
-    }
-
     fn handle_header(
         &mut self,
         input: Input<'_>,
@@ -572,40 +477,16 @@ impl JxlIncrementalDecoder {
             return Ok(self.set_need_more(&input, 0, 1));
         }
 
-        let mut stream = StreamSliceInput::new(&[], input.bytes, input.reaches_end());
+        let mut stream = StreamSliceInput::new(input.bytes, input.reaches_end());
         let res = {
             let core = self.core.as_mut().expect("core initialized");
             Self::process_core(core, &mut stream, None, self.pulse.as_ref(), pulse)
         };
-        let consumed = stream.slice_consumed();
-        if consumed > 0 {
-            let taken = &input.bytes[..consumed];
-            self.cursor += consumed as u64;
-            if self.max_still_codestream_level == JxlCodestreamLevel::Level10 {
-                if self.header_replay_buf.try_reserve(taken.len()).is_err() {
-                    return self.fail_jxl(whereat::at!(JxlError::OutOfMemory(
-                        "allocating Level 10 header replay buffer".into()
-                    )));
-                }
-                self.header_replay_buf.extend_from_slice(taken);
-            }
-        }
+        let consumed = stream.consumed();
+        self.cursor += consumed as u64;
 
         match res {
             Ok(ProcessingResult::Complete { .. }) => {
-                // Animated input decoded as a still must obey Level 5 even when
-                // Level 10 was opted into for stills (matches `read_header`).
-                let needs_level5_replay = self.max_still_codestream_level
-                    == JxlCodestreamLevel::Level10
-                    && self
-                        .core
-                        .as_ref()
-                        .and_then(|c| c.basic_info())
-                        .is_some_and(|info| info.animation.is_some());
-                if needs_level5_replay {
-                    self.replay_animated_still_at_level5(input.total_len, pulse, step_stop)?;
-                }
-                self.header_replay_buf = Vec::new();
                 self.is_container = self
                     .core
                     .as_ref()
@@ -723,29 +604,23 @@ impl JxlIncrementalDecoder {
         pulse: Option<&dyn zencodec::Pulse>,
         step_stop: Option<&dyn Stop>,
     ) -> Result<Progress, StepError<At<zencodec::CodecError>>> {
-        if self.replay_tail_pos >= self.replay_tail.len() && input.offset != self.cursor {
+        if input.offset != self.cursor {
             self.need = [InputRequest::at_least(self.cursor, 1)];
             self.has_need = true;
             return Ok(Progress::need(0));
         }
-        let slice_for_step = if input.offset == self.cursor {
-            input.bytes
-        } else {
-            &[]
-        };
-        let eof = input.offset == self.cursor && input.reaches_end();
-        if self.replay_tail_pos >= self.replay_tail.len() && slice_for_step.is_empty() && !eof {
+        let slice_for_step = input.bytes;
+        let eof = input.reaches_end();
+        if slice_for_step.is_empty() && !eof {
             return Ok(self.set_need_more(&input, 0, 1));
         }
 
-        let (res, prefix_used, slice_used) = {
-            let prefix = &self.replay_tail[self.replay_tail_pos..];
-            let mut stream = StreamSliceInput::new(prefix, slice_for_step, eof);
+        let (res, slice_used) = {
+            let mut stream = StreamSliceInput::new(slice_for_step, eof);
             let core = self.core.as_mut().expect("core initialized");
             let r = Self::process_core(core, &mut stream, None, self.pulse.as_ref(), pulse);
-            (r, stream.prefix_consumed(), stream.slice_consumed())
+            (r, stream.consumed())
         };
-        self.consume_replay_prefix(prefix_used);
         if slice_used > 0 {
             self.cursor += slice_used as u64;
         }
@@ -799,8 +674,7 @@ impl JxlIncrementalDecoder {
         step_stop: Option<&dyn Stop>,
     ) -> Result<Progress, StepError<At<zencodec::CodecError>>> {
         let meta = self.meta.clone().expect("meta ready before Pixels");
-        let has_replay = self.replay_tail_pos < self.replay_tail.len();
-        if !has_replay && input.offset != self.cursor {
+        if input.offset != self.cursor {
             if prior_consumed > 0 {
                 return Ok(self.set_need_more(&input, prior_consumed, 1));
             }
@@ -809,19 +683,14 @@ impl JxlIncrementalDecoder {
             return Ok(Progress::need(0));
         }
 
-        let slice_for_step = if input.offset == self.cursor {
-            input.bytes
-        } else {
-            &[]
-        };
-        let eof = input.offset == self.cursor && input.reaches_end();
+        let slice_for_step = input.bytes;
+        let eof = input.reaches_end();
 
         // Direct-write fast path: complete input to EOF, authoritative sample
         // policy (`!defer_pixels_for_trailer`), no extra orientation transform,
         // and a direct-write sink that can lend all rows in one strided buffer.
         // Never borrows a final sink loan on partial/chunked delivery.
         let can_try_direct = !self.began
-            && !has_replay
             && eof
             && !self.defer_pixels_for_trailer
             && self.extra_orientation.is_identity()
@@ -867,7 +736,7 @@ impl JxlIncrementalDecoder {
                         meta.bytes_per_row,
                         stride,
                     );
-                    let mut stream = StreamSliceInput::new(&[], slice_for_step, true);
+                    let mut stream = StreamSliceInput::new(slice_for_step, true);
                     let core = self.core.as_mut().expect("core initialized");
                     let r = Self::process_core(
                         core,
@@ -876,7 +745,7 @@ impl JxlIncrementalDecoder {
                         self.pulse.as_ref(),
                         pulse,
                     );
-                    let used = stream.slice_consumed();
+                    let used = stream.consumed();
                     if matches!(r, Ok(ProcessingResult::Complete { .. })) {
                         let hdr = self.current_hdr(&meta);
                         if meta.should_clamp_f32(&hdr) {
@@ -903,7 +772,7 @@ impl JxlIncrementalDecoder {
                         meta.height as usize,
                         meta.bytes_per_row,
                     );
-                    let mut stream = StreamSliceInput::new(&[], slice_for_step, true);
+                    let mut stream = StreamSliceInput::new(slice_for_step, true);
                     let core = self.core.as_mut().expect("core initialized");
                     let r = Self::process_core(
                         core,
@@ -912,7 +781,7 @@ impl JxlIncrementalDecoder {
                         self.pulse.as_ref(),
                         pulse,
                     );
-                    let used = stream.slice_consumed();
+                    let used = stream.consumed();
                     if matches!(r, Ok(ProcessingResult::Complete { .. })) {
                         let hdr = self.current_hdr(&meta);
                         if meta.should_clamp_f32(&hdr) {
@@ -972,15 +841,14 @@ impl JxlIncrementalDecoder {
             }
         }
 
-        let (res, prefix_used, slice_used) = {
-            let prefix = &self.replay_tail[self.replay_tail_pos..];
+        let (res, slice_used) = {
             let storage = self.pixel_storage.as_mut().expect("storage allocated");
             let output = JxlOutputBuffer::new(
                 storage.as_bytes_mut(),
                 meta.height as usize,
                 meta.bytes_per_row,
             );
-            let mut stream = StreamSliceInput::new(prefix, slice_for_step, eof);
+            let mut stream = StreamSliceInput::new(slice_for_step, eof);
             let core = self.core.as_mut().expect("core initialized");
             // When intermediate previews are not requested, batch single-pass
             // multi-group HF sections for parallel decode/render instead of
@@ -997,9 +865,8 @@ impl JxlIncrementalDecoder {
                 self.pulse.as_ref(),
                 pulse,
             );
-            (r, stream.prefix_consumed(), stream.slice_consumed())
+            (r, stream.consumed())
         };
-        self.consume_replay_prefix(prefix_used);
         if slice_used > 0 {
             self.cursor += slice_used as u64;
         }
@@ -1013,12 +880,8 @@ impl JxlIncrementalDecoder {
                     // boxes are drained and sample policy is authoritative.
                     self.deferred_storage = Some(storage);
                     self.state = State::Trailer;
-                    let rest = if input.offset == self.cursor - slice_used as u64 {
-                        Input::new(self.cursor, &slice_for_step[slice_used..])
-                            .with_total_len_opt(input.total_len)
-                    } else {
-                        input
-                    };
+                    let rest = Input::new(self.cursor, &slice_for_step[slice_used..])
+                        .with_total_len_opt(input.total_len);
                     return self.handle_trailer(rest, total_consumed, sink, pulse, step_stop);
                 }
 
@@ -1067,7 +930,7 @@ impl JxlIncrementalDecoder {
                     )));
                 }
                 if self.accepts_provisional {
-                    let data_advanced = prefix_used > 0 || slice_used > 0;
+                    let data_advanced = slice_used > 0;
                     let completed = self
                         .core
                         .as_ref()
@@ -1156,8 +1019,7 @@ impl JxlIncrementalDecoder {
 
         let mut total_consumed = prior_consumed;
         if should_drain {
-            let has_replay = self.replay_tail_pos < self.replay_tail.len();
-            if !has_replay && input.offset != self.cursor {
+            if input.offset != self.cursor {
                 if total_consumed > 0 {
                     return Ok(self.set_need_more(&input, total_consumed, 1));
                 }
@@ -1165,21 +1027,15 @@ impl JxlIncrementalDecoder {
                 self.has_need = true;
                 return Ok(Progress::need(0));
             }
-            let slice_for_step = if input.offset == self.cursor {
-                input.bytes
-            } else {
-                &[]
-            };
-            let eof = input.offset == self.cursor && input.reaches_end();
+            let slice_for_step = input.bytes;
+            let eof = input.reaches_end();
 
-            let (res, prefix_used, slice_used) = {
-                let prefix = &self.replay_tail[self.replay_tail_pos..];
-                let mut stream = StreamSliceInput::new(prefix, slice_for_step, eof);
+            let (res, slice_used) = {
+                let mut stream = StreamSliceInput::new(slice_for_step, eof);
                 let core = self.core.as_mut().expect("core initialized");
                 let r = Self::process_core(core, &mut stream, None, self.pulse.as_ref(), pulse);
-                (r, stream.prefix_consumed(), stream.slice_consumed())
+                (r, stream.consumed())
             };
-            self.consume_replay_prefix(prefix_used);
             if slice_used > 0 {
                 self.cursor += slice_used as u64;
             }
@@ -1414,8 +1270,6 @@ impl JxlIncrementalDecoder {
         self.core = None;
         self.pixel_storage = None;
         self.deferred_storage = None;
-        self.header_replay_buf = Vec::new();
-        self.replay_tail = Vec::new();
         self.details = Some(details);
         self.state = State::Done(output_info.clone());
         if !self.reported_done {

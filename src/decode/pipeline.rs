@@ -407,7 +407,7 @@ pub(crate) fn decode_with_still_admission_and_cms(
     finish_decoded_frame(
         final_decoder,
         &mut input,
-        Some((data, trailing_options)),
+        Some((data, trailing_options, admission)),
         buf,
         meta,
         stop.as_deref(),
@@ -529,21 +529,11 @@ type TrailingBoxes = (
 fn scan_trailing_boxes(
     data: &[u8],
     options: JxlDecoderOptions,
+    admission: Option<HeaderAdmission<'_>>,
     step_stop: Option<&dyn enough::Stop>,
 ) -> Result<TrailingBoxes, At<JxlError>> {
-    use jxl::api::states;
     let mut input = data;
-    let decoder = JxlDecoder::<states::Initialized>::new(options);
-    let init_res = match step_stop {
-        Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
-        None => decoder.process(&mut input),
-    }
-    .map_err(|e| e.map_error(map_err))?;
-    let ProcessingResult::Complete { result: decoder } = init_res else {
-        return Err(whereat::at!(JxlError::UnexpectedEof(
-            "animation metadata header".into()
-        )));
-    };
+    let decoder = read_header_with_stop(&mut input, || options, admission, step_stop)?;
     scan_trailing_frames(input, decoder, step_stop)
 }
 
@@ -607,11 +597,18 @@ fn scan_trailing_frames(
     Ok((gm, ex, xm, hcdr))
 }
 
+type TrailerScan<'a> = (&'a [u8], JxlDecoderOptions, Option<HeaderAdmission<'a>>);
+
+fn terminal_unbounded_auxiliary(data: &[u8]) -> Option<usize> {
+    let box_ = jxl::api::JxlBoxes::new(data).ok()?.last()?.ok()?;
+    (box_.extends_to_end() && matches!(&box_.kind(), b"jhgm" | b"jxli")).then(|| box_.range().start)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_decoded_frame(
     mut final_decoder: JxlDecoder<WithImageInfo>,
     input: &mut &[u8],
-    trailing_scan: Option<(&[u8], JxlDecoderOptions)>,
+    mut trailing_scan: Option<TrailerScan<'_>>,
     mut buf: PixelStorage,
     meta: DecodedHeaderMeta,
     stop: Option<&dyn enough::Stop>,
@@ -637,12 +634,12 @@ pub(crate) fn finish_decoded_frame(
         }};
     }
     if final_decoder.has_more_frames()
-        && let Some((full_data, trailing_options)) = trailing_scan
+        && let Some((full_data, trailing_options, admission)) = trailing_scan.take()
     {
         // A one-shot decode of an animation stops after its first frame, so
         // the boxes after the codestream are further off. Find them with a
         // header-only scan of the whole file (no pixel buffers).
-        match scan_trailing_boxes(full_data, trailing_options, step_stop) {
+        match scan_trailing_boxes(full_data, trailing_options, admission, step_stop) {
             Ok((gm, ex, xm, hc)) => {
                 gain_map = gm.or(gain_map.take());
                 exif = ex.or(exif.take());
@@ -675,6 +672,28 @@ pub(crate) fn finish_decoded_frame(
                     || error.error().kind() == jxl::api::ErrorClass::LimitExceeded =>
             {
                 return Err(error.map_error(map_err));
+            }
+            Err(error)
+                if matches!(error.error(), jxl::api::Error::InvalidBox)
+                    && let Some((data, options, admission)) = trailing_scan
+                    && let Some(offset) = terminal_unbounded_auxiliary(data) =>
+            {
+                // The native frame reader now leaves these boxes to the drain.
+                // Replay the prefix to tell a rejected auxiliary box from any
+                // earlier malformed trailer, which still ends the walk quietly.
+                match scan_trailing_boxes(&data[..offset], options, admission, step_stop) {
+                    Ok(_) => return Err(error.map_error(map_err)),
+                    Err(replay)
+                        if matches!(
+                            replay.error(),
+                            JxlError::Cancelled(_) | JxlError::LimitExceeded(..)
+                        ) || matches!(replay.error(), JxlError::Decode(inner)
+                            if inner.kind() == jxl::api::ErrorClass::LimitExceeded) =>
+                    {
+                        return Err(replay);
+                    }
+                    Err(_) => {}
+                }
             }
             Err(_) => {}
         }
