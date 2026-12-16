@@ -330,6 +330,13 @@ enum JxlEncMode {
 }
 
 impl JxlEncMode {
+    fn native_codec_config(&self) -> jxl_encoder::codec::JxlEncoderConfig {
+        match self {
+            Self::Lossy(config) => config.clone().into(),
+            Self::Lossless(config) => config.clone().into(),
+        }
+    }
+
     fn native_effort(&self) -> u8 {
         match self {
             Self::Lossy(config) => config.effort(),
@@ -838,7 +845,7 @@ impl zencodec::encode::EncoderConfig for JxlEncoderConfig {
         &self,
         image: &ImageCharacteristics,
     ) -> Result<OperatingPoint, EncodeParamsError> {
-        Ok(self.operating_point(image))
+        self.operating_point(image)
     }
 
     fn try_resolve_operating_point_with(
@@ -848,7 +855,7 @@ impl zencodec::encode::EncoderConfig for JxlEncoderConfig {
     ) -> Result<OperatingPoint, EncodeParamsError> {
         let mut adjustments = Vec::new();
         let configured = self.clone().apply_params(params, &mut adjustments)?;
-        let mut point = configured.operating_point(image);
+        let mut point = configured.operating_point(image)?;
         adjustments.extend_from_slice(point.adjustments());
         point = point.with_adjustments(adjustments);
         if let Some(request) = params.fidelity() {
@@ -1189,16 +1196,6 @@ fn default_pixel_color(gray: bool, floating_point: bool) -> ColorSpace {
     } else {
         Transfer::Srgb
     })
-}
-
-fn strip_diffuse_white(color: &mut ColorSpace) {
-    if let ColorSpace::Rgb { diffuse_white, .. }
-    | ColorSpace::RgbCustom { diffuse_white, .. }
-    | ColorSpace::Gray { diffuse_white, .. } = color
-    {
-        // The luminance envelope belongs to HDR metadata.
-        *diffuse_white = None;
-    }
 }
 
 impl JxlEncoder {

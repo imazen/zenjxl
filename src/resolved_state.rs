@@ -1,24 +1,27 @@
 //! Configuration-level identity for a fixed raster and encode job.
 //!
-//! Sweep cells use native default color and no gain map. The adapter also
-//! records explicit source color (including ICC) and its configured gain map.
-//! Caller-supplied job metadata, resource limits and pixel contents still have
-//! to match when using the digest as an encoded-byte key.
+//! Expert sweep cells use native default color and no gain map.
 
+#[cfg(any(feature = "__expert", test))]
 use core::hash::{Hash, Hasher};
 
+#[cfg(any(feature = "__expert", test))]
 use jxl_encoder::api::{EncoderStrategy, SectionedTrees};
+#[cfg(any(feature = "__expert", test))]
 use jxl_encoder::{LosslessConfig, LossyConfig, ProgressiveMode};
+#[cfg(any(feature = "__expert", test))]
 use zenpixels::ColorSpace;
 
 /// Read the native config after effort, distance and tier resolution. The
 /// encoder has setters but no getters for invisible-pixel policy, so callers
 /// supply the same flag they passed to the native constructor.
+#[cfg(any(feature = "__expert", test))]
 pub(crate) enum ResolvedState<'a> {
     VarDct(&'a LossyConfig, bool),
     Modular(&'a LosslessConfig, bool),
 }
 
+#[cfg(any(feature = "__expert", test))]
 impl ResolvedState<'_> {
     pub(crate) fn fingerprint(
         self,
@@ -95,7 +98,7 @@ impl ResolvedState<'_> {
 }
 
 /// Gaborish is suppressed at tier 4 and at small VarDCT distances.
-pub(crate) fn gaborish(config: &LossyConfig) -> Option<bool> {
+pub(crate) fn gaborish(config: &jxl_encoder::LossyConfig) -> Option<bool> {
     (config.effective_distance() > 0.5 && config.faster_decoding() < 4).then(|| config.gaborish())
 }
 
@@ -103,8 +106,10 @@ pub(crate) fn float_bits(value: f32) -> u32 {
     if value == 0.0 { 0 } else { value.to_bits() }
 }
 
+#[cfg(any(feature = "__expert", test))]
 pub(crate) struct Fingerprint(u64);
 
+#[cfg(any(feature = "__expert", test))]
 impl Fingerprint {
     pub(crate) fn new() -> Self {
         Self(0xcbf2_9ce4_8422_2325)
@@ -131,6 +136,7 @@ impl Fingerprint {
     }
 }
 
+#[cfg(any(feature = "__expert", test))]
 impl Hasher for Fingerprint {
     fn write(&mut self, bytes: &[u8]) {
         for &byte in bytes {
