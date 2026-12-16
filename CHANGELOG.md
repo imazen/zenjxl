@@ -9,9 +9,15 @@
 
 ### QUEUED BREAKING CHANGES
 
-- Use the current jxl-encoder development revision for RGB8 lossless trials.
-  The expert sweep identifier `prog2` keeps the precision-split mode,
-  now called `Quantized3Pass` instead of `DcVlfLfAc`.
+- Use the paired jxl-encoder development revision for RGB8 lossless trials.
+  It shares the pixel 0.6 orientation and gain-map metadata types with the
+  zencodec and JPEG-lossy adapters. Registry jxl-encoder 0.4.0 lacks the trial
+  helper. Development consumers need the encoder patch from this workspace
+  until a compatible release is available.
+- The expert sweep identifier `prog2` keeps the precision-split mode, now
+  called `Quantized3Pass` instead of `DcVlfLfAc`. The encoder update also
+  resolves Butteraugli 0.10 for the opt-in `butteraugli-loop` feature.
+  Lossy output bytes can change when that feature is enabled.
 
 - The zenpixels 0.6 cohort replaces `PixelBuffer`, `PixelSlice` and
   `PixelDescriptor` with `PixelBuf`, `PixelView` and `PixelFormat`.
