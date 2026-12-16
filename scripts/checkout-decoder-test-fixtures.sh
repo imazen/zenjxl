@@ -2,8 +2,8 @@
 set -euo pipefail
 
 destination=${1:-../zenjxl-decoder}
-# Match the native decoder pin in Cargo.toml.
-revision=33a8f828e00461a7e2bf8fee9d5ead989eed2fb7
+# Use the fixture commit for the zenjxl-decoder version in Cargo.toml.
+revision=121df16ca5d97762905b37c1bbd471e98d9bb925
 mkdir -- "$destination"
 git init "$destination"
 git -C "$destination" fetch --no-tags --depth 1 https://github.com/imazen/zenjxl-decoder "$revision"
