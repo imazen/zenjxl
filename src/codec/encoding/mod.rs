@@ -4,6 +4,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 use jxl_encoder::codec::JxlJobError;
 use jxl_encoder::{LosslessConfig, LossyConfig, PixelLayout};
+use zencodec::encode::RowEncoder as _;
 use zencodec::encode::{
     DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
     EffortSupport, EncodeCapabilities, EncodeDeclaration, EncodeJob as _, EncodeOutput,
@@ -16,9 +17,7 @@ mod operating_point;
 pub use operating_point::JxlCustomParams;
 use operating_point::{encode_mode, native_decode_level, native_for_pixels};
 use zencodec::{Metadata, ResourceLimits, UnsupportedOperation};
-use zenpixels::{
-    ChannelOrder, ColorSpace, HdrMetadata, PixelView, SampleLayout, SampleType, Transfer,
-};
+use zenpixels::{ChannelOrder, ColorSpace, PixelView, SampleLayout, SampleType, Transfer};
 
 use enough::Stop;
 
@@ -39,43 +38,6 @@ fn apply_threads(mode: &JxlEncMode, limits: &Option<ResourceLimits>) -> JxlEncMo
         JxlEncMode::Lossy(cfg) => JxlEncMode::Lossy(cfg.clone().with_threads(threads)),
         JxlEncMode::Lossless(cfg) => JxlEncMode::Lossless(cfg.clone().with_threads(threads)),
     }
-}
-
-/// Map the caller's [`ResourceLimits`] onto a [`jxl_encoder::Limits`] for
-/// the encode paths.
-///
-/// Returns `Some` when the caller set an explicit memory budget OR a
-/// non-default [`zencodec::resources::AllocPreference`] — both must reach the core:
-///
-/// - `max_memory_bytes` becomes the hard budget for jxl-encoder's
-///   calibrated `encode_preflight` (size / effort / path / thread-aware):
-///   the encoder picks the largest thread count whose estimated peak fits
-///   the budget and rejects (`EncodeError::LimitExceeded`, mapped to
-///   `Resource(Limits(Memory))` by [`crate::error`]) only when even the
-///   single-threaded estimate exceeds it. When unset, the core applies
-///   its path-aware default cap (4 GiB lossy / 8 GiB lossless) — so
-///   forwarding the caller's real budget matters in BOTH directions: a
-///   tight cap is enforced honestly, and a raised cap admits large
-///   encodes the default would reject (≳50 MP lossy / ≳15.7 MP
-///   lossless-e7 estimate past the defaults).
-/// - `prefer_fallible_allocations == Fallible` selects `try_reserve` for
-///   the encoder's dimension-driven buffers (graceful `Oom` error instead
-///   of an allocator abort). `Infallible` and `CodecDefault` both map to
-///   the core's default infallible path (`fallible_alloc(false)`).
-pub(super) fn to_jxl_encode_limits(limits: &Option<ResourceLimits>) -> Option<jxl_encoder::Limits> {
-    use zencodec::resources::AllocPreference;
-    let l = limits.as_ref()?;
-    if l.max_memory_bytes.is_none()
-        && l.prefer_fallible_allocations == AllocPreference::CodecDefault
-    {
-        return None;
-    }
-    let mut out = jxl_encoder::Limits::new()
-        .with_fallible_alloc(l.prefer_fallible_allocations == AllocPreference::Fallible);
-    if let Some(bytes) = l.max_memory_bytes {
-        out = out.with_max_memory_bytes(bytes);
-    }
-    Some(out)
 }
 
 // ── Capabilities ────────────────────────────────────────────────────
@@ -1083,9 +1045,6 @@ impl zencodec::encode::EncodeJob for JxlEncodeJob {
             limits: self.limits,
             pulse: self.pulse,
             gain_map: self.config.gain_map.clone(),
-            pixels_color: None,
-            pixels_origin: None,
-            pixels_hdr: HdrMetadata::default(),
         })
     }
 
@@ -1101,20 +1060,36 @@ impl zencodec::encode::EncodeJob for JxlEncodeJob {
         self,
         declaration: &EncodeDeclaration,
     ) -> Result<JxlRowEncoder, At<zencodec::CodecError>> {
-        let plan = self
-            .row_plan(declaration)
+        self.row_plan(declaration)
             .map_err(zencodec::CodecError::of)?;
-        let mut encoder = zencodec::encode::EncodeJob::encoder(self)?;
-        encoder.pixels_color = Some(declaration.pixel_format.color().clone());
-        if let Some(metadata) = &declaration.pixel_metadata {
-            encoder.pixels_origin = metadata.origin.clone();
-            encoder.pixels_hdr = metadata.hdr.clone();
-        }
+        let pulse = self.pulse.clone();
+        let limits = self.limits;
+        let encoder = zencodec::encode::EncodeJob::encoder(self)?;
+        let mut native_declaration = declaration.clone();
+        let layout = declaration.pixel_format.layout();
+        let packed = if layout.sample() == SampleType::U8
+            && matches!(layout.order(), ChannelOrder::Rgbx | ChannelOrder::Bgrx)
+        {
+            let format = declaration
+                .pixel_format
+                .with_layout_adapting_alpha(SampleLayout::RGB8, zenpixels::AlphaMode::None)
+                .map_err(|error| row_input_error(error.to_string()))?;
+            native_declaration.pixel_format = format.clone();
+            Some(format)
+        } else {
+            None
+        };
+        let native = encoder
+            .into_native_job()?
+            .row_encoder(&native_declaration)
+            .map_err(map_native_job_error)?;
         Ok(JxlRowEncoder {
-            encoder,
-            plan,
+            native,
             declaration: declaration.clone(),
-            stream: StreamState::Empty,
+            packed,
+            pulse,
+            limits,
+            rows_pushed: 0,
         })
     }
 
@@ -1132,20 +1107,6 @@ impl zencodec::encode::EncodeJob for JxlEncodeJob {
 
 // ── JxlEncoder ──────────────────────────────────────────────────────
 
-/// Streaming state for incremental row pushing.
-enum StreamState {
-    /// No rows pushed yet.
-    Empty,
-    /// Accumulating raw pixel bytes.
-    Accumulating {
-        width: u32,
-        layout: PixelLayout,
-        descriptor: PixelFormat,
-        data: Vec<u8>,
-        rows_pushed: u32,
-    },
-}
-
 /// Single-image one-shot JPEG XL encoder.
 ///
 /// Implements [`zencodec::encode::Encoder`]. For incremental row-level
@@ -1160,47 +1121,23 @@ pub struct JxlEncoder {
     /// The job's control; the native encoder polls it for cancellation.
     pulse: Option<zencodec::SharedPulse>,
     gain_map: Option<Arc<GainMapData>>,
-    /// The colour the pixel descriptor states, for when the metadata
-    /// describes none.
-    pixels_color: Option<ColorSpace>,
-    pixels_origin: Option<zenpixels::ColorOrigin>,
-    pixels_hdr: HdrMetadata,
 }
 
 /// Started row-level JPEG XL encoder implementing [`zencodec::encode::RowEncoder`].
 pub struct JxlRowEncoder {
-    encoder: JxlEncoder,
-    plan: zencodec::encode::EncodePlan,
+    native: jxl_encoder::codec::JxlRowEncoder,
     declaration: EncodeDeclaration,
-    stream: StreamState,
+    packed: Option<PixelFormat>,
+    pulse: Option<zencodec::SharedPulse>,
+    limits: Option<ResourceLimits>,
+    rows_pushed: u32,
 }
 
 impl JxlEncoder {
-    fn check_row_control(&self) -> Result<(), At<JxlError>> {
-        if let Some(pulse) = &self.pulse {
-            enough::Stop::check(pulse)
-                .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
-        }
-        Ok(())
-    }
-
     /// Map a PixelFormat to the jxl-encoder PixelLayout.
     fn descriptor_to_layout(desc: &PixelFormat) -> Result<PixelLayout, At<JxlError>> {
         jxl_encoder::codec::pixel_layout(desc).map_err(Self::map_native_input_error)
     }
-}
-
-fn default_pixel_color(gray: bool, floating_point: bool) -> ColorSpace {
-    let color = if gray {
-        ColorSpace::GRAY_SRGB
-    } else {
-        ColorSpace::SRGB
-    };
-    color.with_transfer(if floating_point {
-        Transfer::Linear
-    } else {
-        Transfer::Srgb
-    })
 }
 
 impl JxlEncoder {
@@ -1218,41 +1155,7 @@ impl JxlEncoder {
         })
     }
 
-    fn prepare_pixel_metadata(
-        &self,
-        layout: PixelLayout,
-    ) -> Result<jxl_encoder::codec::PreparedPixelMetadata<'_>, At<JxlError>> {
-        let color = self
-            .pixels_color
-            .as_ref()
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| {
-                Cow::Owned(default_pixel_color(layout.is_grayscale(), layout.is_f32()))
-            });
-        jxl_encoder::codec::prepare_pixel_metadata(
-            layout,
-            &color,
-            self.pixels_origin.as_ref(),
-            self.metadata.as_ref(),
-            self.pixels_hdr.clone(),
-            self.policy,
-        )
-        .map_err(Self::map_native_input_error)
-    }
-
-    /// Check ResourceLimits dimension caps (max_width / max_height /
-    /// max_pixels) against the given dimensions.
-    ///
-    /// The memory cap (`ResourceLimits::max_memory_bytes`) is deliberately
-    /// NOT checked here. The old `w*h*bpp` input-buffer arm was dishonest
-    /// versus the encoder's true peak working set (tens to hundreds of
-    /// bytes per pixel, not `bpp`). The cap is forwarded to jxl-encoder
-    /// instead (see [`to_jxl_encode_limits`]), whose calibrated
-    /// `encode_preflight` performs the honest size/effort/path/thread-aware
-    /// admission check and walks the thread count down to fit the budget.
-    /// The core's estimate includes the input buffer, so every encode the
-    /// old arm rejected is still rejected — this is strictly more
-    /// enforcement, not less.
+    /// Check caller-supplied geometry caps before classifying conflicts.
     fn check_limits(&self, width: u32, height: u32) -> Result<(), At<JxlError>> {
         if let Some(ref limits) = self.limits {
             limits
@@ -1260,75 +1163,6 @@ impl JxlEncoder {
                 .map_err(|e| whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind())))?;
         }
         Ok(())
-    }
-
-    /// Check encoded output size against `max_output_bytes`.
-    fn check_encoded_output_size(&self, encoded: &[u8]) -> Result<(), At<JxlError>> {
-        if let Some(ref limits) = self.limits {
-            limits
-                .check_output_size(encoded.len() as u64)
-                .map_err(|e| whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind())))?;
-        }
-        Ok(())
-    }
-
-    /// Encode pixel data using the encode_request API with metadata + stop support.
-    fn encode_with_metadata(
-        &self,
-        data: &[u8],
-        width: u32,
-        height: u32,
-        layout: PixelLayout,
-    ) -> Result<Vec<u8>, At<JxlError>> {
-        let prepared = self.prepare_pixel_metadata(layout)?;
-        let jxl_meta = prepared.metadata();
-
-        // Thread the caller's memory budget AND allocation preference into
-        // the encoder (see `to_jxl_encode_limits`). The budget drives
-        // jxl-encoder's honest pre-flight admission + thread walk-down;
-        // without it the core applies its path-aware default cap (4 GiB
-        // lossy / 8 GiB lossless), which large trusted batch encodes
-        // (≳50 MP lossy) blow through unless the caller's raised
-        // `ResourceLimits::max_memory_bytes` is forwarded here.
-        let jxl_limits = to_jxl_encode_limits(&self.limits);
-
-        let encode = |req: jxl_encoder::EncodeRequest<'_>| -> Result<Vec<u8>, At<JxlError>> {
-            let req = if let Some(encoding) = prepared.color_encoding() {
-                req.with_color_encoding(encoding.clone())
-            } else {
-                req
-            };
-            let req = req.with_metadata(&jxl_meta);
-            let req = if let Some(ref lim) = jxl_limits {
-                req.with_limits(lim)
-            } else {
-                req
-            };
-            let req = if let Some(ref pulse) = self.pulse {
-                req.with_stop(pulse)
-            } else {
-                req
-            };
-            req.encode(data).map_err_at(JxlError::Encode)
-        };
-
-        let pixels = u64::from(width) * u64::from(height);
-        match self.mode.for_pixels(self.effort_request, pixels).as_ref() {
-            JxlEncMode::Lossy(cfg) => encode(cfg.encode_request(width, height, layout)),
-            JxlEncMode::Lossless(cfg) => encode(cfg.encode_request(width, height, layout)),
-        }
-    }
-
-    /// If a gain map is configured, wrap the encoded JXL with a `jhgm` box.
-    ///
-    /// Bare codestreams are wrapped in a container first. Container-format
-    /// output gets the jhgm box appended.
-    fn maybe_attach_gain_map(&self, encoded: Vec<u8>) -> Result<Vec<u8>, At<JxlError>> {
-        match &self.gain_map {
-            Some(gm) => jxl_encoder::append_gain_map_box(&encoded, &gm.jhgm_payload)
-                .map_err(|e| whereat::at!(JxlError::Encode(e))),
-            None => Ok(encoded),
-        }
     }
 }
 
@@ -1360,7 +1194,9 @@ impl zencodec::encode::Encoder for JxlEncoder {
 }
 
 impl JxlEncoder {
-    fn into_native_job(self) -> Result<jxl_encoder::codec::JxlEncodeJob, At<zencodec::CodecError>> {
+    pub(super) fn into_native_job(
+        self,
+    ) -> Result<jxl_encoder::codec::JxlEncodeJob, At<zencodec::CodecError>> {
         let mut config = self.mode.native_codec_config();
         if let Some(request @ Effort::Adaptive(_)) = self.effort_request {
             config = config.try_with_effort(request).map_err(|error| {
@@ -1405,177 +1241,109 @@ fn map_native_job_error(error: At<JxlJobError>) -> At<zencodec::CodecError> {
     })
 }
 
+#[track_caller]
+fn row_input_error(message: alloc::string::String) -> At<zencodec::CodecError> {
+    zencodec::CodecError::of(whereat::at!(JxlError::InvalidInput(message)))
+}
+
+#[track_caller]
+fn row_allocation_error(message: alloc::string::String) -> At<zencodec::CodecError> {
+    zencodec::CodecError::of(whereat::at!(JxlError::OutOfMemory(message)))
+}
+
+impl JxlRowEncoder {
+    fn check_control(&self) -> Result<(), At<zencodec::CodecError>> {
+        if let Some(pulse) = &self.pulse {
+            enough::Stop::check(pulse).map_err(|reason| {
+                zencodec::CodecError::of(whereat::at!(JxlError::Cancelled(reason)))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn push_packed_rows(
+        &mut self,
+        rows: PixelView<'_>,
+        total: u32,
+    ) -> Result<(), At<zencodec::CodecError>> {
+        let format = self.packed.as_ref().expect("packed row format");
+        // Preserve the facade's packed retention and omit undefined X samples.
+        if let Some(limits) = &self.limits {
+            let retained = (u64::from(rows.width()) * u64::from(total))
+                .checked_mul(4)
+                .ok_or_else(|| row_allocation_error("row capacity overflow".into()))?;
+            limits.check_memory(retained).map_err(|error| {
+                zencodec::CodecError::of(whereat::at!(JxlError::LimitExceeded(
+                    error.to_string(),
+                    error.kind()
+                )))
+            })?;
+        }
+        let stride = rows.width() as usize * 3;
+        let count = stride
+            .checked_mul(rows.height() as usize)
+            .ok_or_else(|| row_allocation_error("row capacity overflow".into()))?;
+        let mut bytes = alloc::vec::Vec::new();
+        bytes
+            .try_reserve_exact(count)
+            .map_err(|error| row_allocation_error(error.to_string()))?;
+        let rgb = rows.format().layout().order() == ChannelOrder::Rgbx;
+        for y in 0..rows.height() {
+            for &[a, g, b, _] in rows.row(y).as_chunks::<4>().0 {
+                bytes.extend_from_slice(&if rgb { [a, g, b] } else { [b, g, a] });
+            }
+        }
+        let packed = PixelView::new(&bytes, rows.width(), rows.height(), stride, format)
+            .map_err(|error| row_input_error(error.to_string()))?;
+        self.native.push_rows(packed).map_err(map_native_job_error)
+    }
+}
+
 impl zencodec::encode::RowEncoder for JxlRowEncoder {
     type Error = At<zencodec::CodecError>;
 
-    fn reject(op: UnsupportedOperation) -> At<zencodec::CodecError> {
+    fn reject(op: UnsupportedOperation) -> Self::Error {
         JxlError::from(op).into()
     }
 
-    fn plan(&self) -> &zencodec::encode::EncodePlan {
-        &self.plan
+    fn plan(&self) -> &EncodePlan {
+        self.native.plan()
     }
 
-    fn push_rows(&mut self, rows: PixelView<'_>) -> Result<(), At<zencodec::CodecError>> {
-        (move || -> Result<(), At<JxlError>> {
-            let desc = rows.format();
-            let width = rows.width();
-            let num_rows = rows.height();
-
-            self.encoder.check_row_control()?;
-            let previous = match &self.stream {
-                StreamState::Empty => 0,
-                StreamState::Accumulating {
-                    width: prior_width,
-                    descriptor,
-                    rows_pushed,
-                    ..
-                } => {
-                    if *prior_width != width || descriptor != desc {
-                        return Err(whereat::at!(JxlError::InvalidInput(
-                            "row dimensions or descriptor changed".into()
-                        )));
-                    }
-                    *rows_pushed
-                }
-            };
-            let total = previous
-                .checked_add(num_rows)
-                .ok_or_else(|| whereat::at!(JxlError::InvalidInput("row count overflow".into())))?;
-            if width != self.declaration.width
-                || total > self.declaration.height
-                || &self.declaration.pixel_format != desc
-            {
-                return Err(whereat::at!(JxlError::InvalidInput(
-                    "rows differ from declared canvas".into()
-                )));
-            }
-            self.encoder.check_limits(width, total)?;
-            if let Some(limits) = &self.encoder.limits {
-                let bytes = u64::from(width)
-                    .checked_mul(u64::from(total))
-                    .and_then(|n| n.checked_mul(desc.layout().bytes_per_pixel() as u64))
-                    .ok_or_else(|| {
-                        whereat::at!(JxlError::OutOfMemory("row capacity overflow".into()))
-                    })?;
-                limits
-                    .check_memory(bytes)
-                    .map_err(|e| whereat::at!(JxlError::LimitExceeded(e.to_string(), e.kind())))?;
-            }
-
-            if let Some(exact) = self.declaration.exact_depth
-                && !exact
-                    .holds_for(&rows)
-                    .map_err(|e| whereat::at!(JxlError::InvalidInput(e.to_string())))?
-            {
-                return Err(whereat::at!(JxlError::InvalidInput(
-                    "samples contradict the declared exact depth".into()
-                )));
-            }
-
-            // Rgbx8 / Bgrx8: strip padding byte and coerce to Rgb8 in the
-            // accumulated buffer, then treat the stream as Rgb8 internally.
-            let pf = desc.layout().order();
-            let (layout, bytes_cow): (PixelLayout, alloc::borrow::Cow<'_, [u8]>) =
-                if desc.layout().sample() == SampleType::U8
-                    && matches!(pf, ChannelOrder::Rgbx | ChannelOrder::Bgrx)
-                {
-                    let raw = rows
-                        .to_contiguous_bytes()
-                        .map_err(|error| whereat::at!(JxlError::OutOfMemory(error.to_string())))?;
-                    let mut rgb =
-                        alloc::vec::Vec::with_capacity((width as usize) * (num_rows as usize) * 3);
-                    if matches!(pf, ChannelOrder::Rgbx) {
-                        for px in raw.as_chunks::<4>().0.iter() {
-                            rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-                        }
-                    } else {
-                        for px in raw.as_chunks::<4>().0.iter() {
-                            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-                        }
-                    }
-                    (PixelLayout::Rgb8, alloc::borrow::Cow::Owned(rgb))
-                } else {
-                    (
-                        JxlEncoder::descriptor_to_layout(desc)?,
-                        rows.to_contiguous_bytes().map_err(|error| {
-                            whereat::at!(JxlError::OutOfMemory(error.to_string()))
-                        })?,
-                    )
-                };
-            let bytes: &[u8] = &bytes_cow;
-
-            match &mut self.stream {
-                StreamState::Empty => {
-                    let mut data = Vec::new();
-                    data.try_reserve(bytes.len()).map_err(|_| {
-                        whereat::at!(JxlError::OutOfMemory("row accumulation".into()))
-                    })?;
-                    data.extend_from_slice(bytes);
-                    self.stream = StreamState::Accumulating {
-                        width,
-                        layout,
-                        descriptor: desc.clone(),
-                        data,
-                        rows_pushed: num_rows,
-                    };
-                }
-                StreamState::Accumulating {
-                    data, rows_pushed, ..
-                } => {
-                    data.try_reserve(bytes.len()).map_err(|_| {
-                        whereat::at!(JxlError::OutOfMemory("row accumulation".into()))
-                    })?;
-                    data.extend_from_slice(bytes);
-                    *rows_pushed = total;
-                }
-            }
-            self.encoder.pixels_color = Some(desc.color().clone());
-            Ok(())
-        })()
-        .map_err(zencodec::CodecError::of)
+    fn push_rows(&mut self, rows: PixelView<'_>) -> Result<(), Self::Error> {
+        self.check_control()?;
+        let total = self
+            .rows_pushed
+            .checked_add(rows.height())
+            .ok_or_else(|| row_input_error("row count overflow".into()))?;
+        if rows.width() != self.declaration.width
+            || total > self.declaration.height
+            || rows.format() != &self.declaration.pixel_format
+        {
+            return Err(row_input_error("rows differ from declared canvas".into()));
+        }
+        if self.packed.is_some() {
+            self.push_packed_rows(rows, total)?;
+        } else {
+            self.native.push_rows(rows).map_err(map_native_job_error)?;
+        }
+        self.rows_pushed = total;
+        Ok(())
     }
 
     fn finish_output(
         self,
-    ) -> Result<zencodec::output_patch::OutputFinish<EncodeOutput>, At<zencodec::CodecError>> {
-        (move || -> Result<zencodec::output_patch::OutputFinish<EncodeOutput>, At<JxlError>> {
-            self.encoder.check_row_control()?;
-            let StreamState::Accumulating {
-                width,
-                layout,
-                ref data,
-                rows_pushed,
-                ..
-            } = self.stream
-            else {
-                // Calling `finish()` before any rows were pushed is an
-                // out-of-sequence call, not a bad parameter value.
-                return Err(whereat::at!(JxlError::InvalidState(
-                    "finish: no rows were pushed".into(),
-                )));
-            };
-
-            if rows_pushed != self.declaration.height {
-                return Err(whereat::at!(JxlError::InvalidInput(
-                    "incomplete declared canvas".into()
-                )));
-            }
-            self.encoder.check_limits(width, rows_pushed)?;
-
-            let encoded = self
-                .encoder
-                .encode_with_metadata(data, width, rows_pushed, layout)?;
-            let encoded = self.encoder.maybe_attach_gain_map(encoded)?;
-            self.encoder.check_encoded_output_size(&encoded)?;
-
-            Ok(zencodec::output_patch::OutputFinish::forward(
-                EncodeOutput::new(encoded, ImageFormat::Jxl)
-                    .with_mime_type("image/jxl")
-                    .with_extension("jxl"),
-            ))
-        })()
-        .map_err(zencodec::CodecError::of)
+    ) -> Result<zencodec::output_patch::OutputFinish<EncodeOutput>, Self::Error> {
+        self.check_control()?;
+        if self.rows_pushed == 0 {
+            return Err(zencodec::CodecError::of(whereat::at!(
+                JxlError::InvalidState("finish: no rows were pushed".into())
+            )));
+        }
+        if self.rows_pushed != self.declaration.height {
+            return Err(row_input_error("incomplete declared canvas".into()));
+        }
+        self.native.finish_output().map_err(map_native_job_error)
     }
 }
 

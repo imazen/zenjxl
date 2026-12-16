@@ -11,6 +11,7 @@ fn jxl_admits_declared_rows_and_preserves_padded_input() {
         PixelFormat::RGB8_SRGB,
         PixelFormat::RGBA8_SRGB,
         PixelFormat::RGBX8_SRGB,
+        PixelFormat::BGRX8_SRGB,
     ] {
         let data: Vec<u8> = (0..96).map(|n| (n * 13) as u8).collect();
         let image = || PixelView::new(&data, 5, 4, 24, &desc).unwrap();
