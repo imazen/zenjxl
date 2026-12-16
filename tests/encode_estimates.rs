@@ -206,3 +206,41 @@ fn native_still_admission_preserves_the_facade_result() {
     let encoded = facade.job().with_limits(limits).encode(view).unwrap();
     assert_eq!(encoded.data(), bound.data().unwrap());
 }
+
+#[test]
+fn a_single_native_timeout_keeps_the_facade_error() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use enough::{Stop, StopReason};
+    use zencodec::{SharedPulse, how_far::StopOnly};
+    use zenjxl::JxlError;
+
+    struct Deadline(AtomicUsize);
+
+    impl Stop for Deadline {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+                return Err(StopReason::TimedOut);
+            }
+            Ok(())
+        }
+    }
+
+    let format = PixelFormat::RGB8_SRGB;
+    let pixels = PixelView::new(&[29, 31, 37], 1, 1, 3, &format).unwrap();
+    let error = JxlEncoderConfig::new()
+        .job()
+        .with_pulse(SharedPulse::new(StopOnly::new(Deadline(AtomicUsize::new(
+            0,
+        )))))
+        .encode(pixels)
+        .unwrap_err();
+    assert_eq!(error.error().codec(), Some("zenjxl"));
+    assert_eq!(
+        error.error().category(),
+        ErrorCategory::Stopped(StopReason::TimedOut)
+    );
+    assert!(matches!(
+        zencodec::find_cause::<JxlError>(&error),
+        Some(JxlError::Cancelled(StopReason::TimedOut))
+    ));
+}
