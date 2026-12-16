@@ -35,6 +35,10 @@
 - `JxlAnimationFrameDecoder` is now `!Sync` (remaining `Send`, matching
   `JxlIncrementalDecoder`) because it holds a persistent native streaming
   decoder instead of buffering all frames eagerly.
+- The development graph pins the decoder source for native output-memory
+  reservations and estimates. Published `zenjxl-decoder` 0.4.0 lacks those
+  APIs. Separate development builds need the decoder patch from this workspace.
+
 - Updated `zenjxl-decoder` to published `0.4.0` (removed `[patch.crates-io]` git pins across `Cargo.toml`, `fuzz/Cargo.toml`, and `validation/collections/Cargo.toml`): migrated `StreamSliceInput` to the
   `no_std`-native `JxlBitstreamInput` signature, switched incremental batching
   to `StreamingMode`, imported `JxlDecoderInner` from `api::low_level`, and

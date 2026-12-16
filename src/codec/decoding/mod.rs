@@ -212,17 +212,13 @@ impl zencodec::decode::DecoderConfig for JxlDecoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        // jxl-encoder ships a calibrated *encode* heuristic; the
-        // zenjxl-decoder dependency exposes no decode estimate, so model
-        // it here (output buffer + VarDCT/modular working set + fixed
-        // overhead). Reported SERIAL: jxl-rs can thread, but the wrapper
-        // does not characterize a scaling knee, so the estimate does not
-        // promise core scaling.
         let out_bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
-        match estimate_jxl_decode(image.width(), image.height(), out_bpp) {
-            Some((peak, wall_ms)) => ResourceEstimate::new(peak, wall_ms)
-                .with_threading(ThreadingInformation::SERIAL)
-                .at_cores(compute.cores()),
+        match jxl::api::JxlDecodeEstimate::for_image(image.width(), image.height(), out_bpp) {
+            Some(estimate) => {
+                ResourceEstimate::new(estimate.peak_memory_bytes(), estimate.single_core_ms())
+                    .with_threading(ThreadingInformation::SERIAL)
+                    .at_cores(compute.cores())
+            }
             None => ResourceEstimate::conservative(image).at_cores(compute.cores()),
         }
     }
@@ -241,44 +237,6 @@ impl zencodec::decode::DecoderConfig for JxlDecoderConfig {
             cms: self.cms,
         }
     }
-}
-
-/// Estimate `(peak_memory_bytes, wall_ms)` for a JXL decode of a
-/// `width × height` image producing `out_bpp` bytes per output pixel.
-///
-/// Returns `None` only on dimension overflow (a forged header), in which
-/// case the caller falls back to
-/// [`ResourceEstimate::conservative`](zencodec::estimate::ResourceEstimate::conservative).
-///
-/// Model (a rough envelope, not a measured calibration — JXL decode peak
-/// is content-dependent on the VarDCT vs modular path):
-/// * **peak** = output buffer (`W·H·out_bpp`) + a VarDCT/modular working
-///   set + a fixed entropy/context overhead. The working set is taken as
-///   `WORKING_BYTES_PER_PX` per pixel — the decoder carries the image as
-///   internal f32 planes (≈ 3·4 B/px for XYB/RGB) plus LF/HF coefficient
-///   and upsampling buffers, the largest live set across the passes.
-/// * **wall_ms** = pixels / throughput, at a conservative
-///   `DECODE_MPIX_PER_S` (JXL decode is markedly slower per pixel than
-///   PNG/JPEG).
-#[must_use]
-fn estimate_jxl_decode(width: u32, height: u32, out_bpp: u8) -> Option<(u64, u64)> {
-    // Internal working set beyond the output buffer: f32 color planes plus
-    // coefficient / upsampling scratch — the dominant live allocation on
-    // the VarDCT path.
-    const WORKING_BYTES_PER_PX: u64 = 24;
-    // Entropy tables, context model, frame header scratch — size-independent.
-    const FIXED_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
-    // Conservative JXL decode throughput (megapixels / second).
-    const DECODE_MPIX_PER_S: f64 = 60.0;
-
-    let pixels = (width as u64).checked_mul(height as u64)?;
-    let output_bytes = pixels.checked_mul(out_bpp as u64)?;
-    let working = pixels.checked_mul(WORKING_BYTES_PER_PX)?;
-    let peak = output_bytes
-        .checked_add(working)?
-        .checked_add(FIXED_OVERHEAD_BYTES)?;
-    let wall_ms = (pixels as f64 / (DECODE_MPIX_PER_S * 1_000.0)).ceil() as u64;
-    Some((peak, wall_ms))
 }
 
 // ── JxlDecodeJob ────────────────────────────────────────────────────
@@ -1415,22 +1373,21 @@ impl JxlDecoder<'_> {
                 ],
             );
             return stages.complete_with_classified(is_jxl_stop, |stages| {
-                let (decoder, meta) =
-                    stages
-                        .begin(header_k)
-                        .complete_with_classified(is_jxl_stop, |stage| {
-                            let (decoder, meta) = read_decode_header(
-                                &mut input,
-                                make_options,
-                                Some(admission),
-                                Some(stage),
-                                &self.preferred,
-                                native_limits.as_ref(),
-                                cms.has_cms(),
-                            )?;
-                            stage.advance(1);
-                            Ok((decoder, meta))
-                        })?;
+                let (decoder, meta, _output_reservation) = stages
+                    .begin(header_k)
+                    .complete_with_classified(is_jxl_stop, |stage| {
+                        let (decoder, meta, output_reservation) = read_decode_header(
+                            &mut input,
+                            make_options,
+                            Some(admission),
+                            Some(stage),
+                            &self.preferred,
+                            native_limits.as_ref(),
+                            cms.has_cms(),
+                        )?;
+                        stage.advance(1);
+                        Ok((decoder, meta, output_reservation))
+                    })?;
                 let (buf, final_decoder) =
                     stages
                         .begin(decode_k)
