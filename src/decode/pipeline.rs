@@ -192,13 +192,13 @@ fn probe_container_metadata(
     let (trailing_exif, trailing_xmp, has_trailing_brob) = scan_trailing_raw_metadata_boxes(data);
     if has_trailing_brob {
         let mut input = data;
-        let trailing = read_header(
+        match read_header(
             &mut input,
             || make_options().with_scan_frames_only(true),
             admission,
         )
-        .and_then(|decoder| scan_trailing_frames(&mut input, decoder, None));
-        match trailing {
+        .and_then(|decoder| scan_trailing_frames(input, decoder, None))
+        {
             Ok((_, ex, xm, _)) => {
                 exif = ex.or(exif);
                 xmp = xm.or(xmp);
@@ -580,18 +580,18 @@ fn scan_trailing_boxes(
             "animation metadata header".into()
         )));
     };
-    scan_trailing_frames(&mut input, decoder, step_stop)
+    scan_trailing_frames(input, decoder, step_stop)
 }
 
 fn scan_trailing_frames(
-    input: &mut &[u8],
+    mut input: &[u8],
     mut decoder: JxlDecoder<WithImageInfo>,
     step_stop: Option<&dyn enough::Stop>,
 ) -> Result<TrailingBoxes, At<JxlError>> {
     while decoder.has_more_frames() {
         let frame_res = match step_stop {
-            Some(s) => decoder.process_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
-            None => decoder.process(input),
+            Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
+            None => decoder.process(&mut input),
         }
         .map_err(|e| e.map_error(map_err))?;
         let ProcessingResult::Complete { result: with_frame } = frame_res else {
@@ -600,8 +600,10 @@ fn scan_trailing_frames(
             )));
         };
         let skip_res = match step_stop {
-            Some(s) => with_frame.skip_frame_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
-            None => with_frame.skip_frame(input),
+            Some(s) => {
+                with_frame.skip_frame_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s))
+            }
+            None => with_frame.skip_frame(&mut input),
         }
         .map_err(|e| e.map_error(map_err))?;
         let ProcessingResult::Complete { result } = skip_res else {
@@ -618,8 +620,8 @@ fn scan_trailing_frames(
         decoder.take_hcdr(),
     );
     let drain_res = match step_stop {
-        Some(s) => decoder.process_with_pulse(input, &jxl::api::StopOnly::borrowed(s)),
-        None => decoder.process(input),
+        Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
+        None => decoder.process(&mut input),
     }
     .map_err(|e| e.map_error(map_err))?;
     match drain_res {
