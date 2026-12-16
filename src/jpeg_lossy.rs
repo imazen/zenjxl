@@ -113,13 +113,17 @@ pub fn recompress_jpeg_lossy_target(
 ) -> Result<Vec<u8>, At<JxlError>> {
     JpegRecompress::new(method, target, effort)
         .encode(jpeg_bytes, decode_rgb8, scorer)
-        .map_err(|error| match error {
-            JpegRecompressError::Encode(error) => error.map_error(JxlError::Encode),
-            JpegRecompressError::Decode(error) => error,
-            other => whereat::at!(JxlError::Encode(jxl_encoder::EncodeError::Internal {
-                message: other.to_string(),
-            })),
-        })
+        .map_err(map_recompress_error)
+}
+
+fn map_recompress_error(error: JpegRecompressError<At<JxlError>>) -> At<JxlError> {
+    match error {
+        JpegRecompressError::Encode(error) => error.map_error(JxlError::Encode),
+        JpegRecompressError::Decode(error) => error,
+        other => whereat::at!(JxlError::Encode(jxl_encoder::EncodeError::Internal {
+            message: other.to_string(),
+        })),
+    }
 }
 
 /// Thin wrapper: PreserveJxl coarsen at an explicit `scale` (no quality loop),
@@ -145,4 +149,23 @@ fn decode_rgb8(codestream: &[u8]) -> Result<(Vec<u8>, u32, u32), At<JxlError>> {
         .into_vec::<u8>()
         .map_err(|error| whereat::at!(JxlError::OutOfMemory(error.to_string())))?;
     Ok((pixels, w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_decode_error_keeps_its_facade_variant_and_trace() {
+        let error = whereat::at!(JxlError::UnexpectedEof(
+            "incomplete JPEG XL candidate".into()
+        ));
+        let trace = error.full_trace().to_string();
+        let returned = map_recompress_error(JpegRecompressError::Decode(error));
+        assert!(matches!(
+            returned.error(),
+            JxlError::UnexpectedEof(message) if message == "incomplete JPEG XL candidate"
+        ));
+        assert_eq!(returned.full_trace().to_string(), trace);
+    }
 }
