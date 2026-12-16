@@ -1,19 +1,18 @@
 //! Checked requests and the native settings used by all encode entry points.
 
-use super::{JxlEncMode, JxlEncoderConfig, default_pixel_color, strip_diffuse_white};
-use crate::resolved_state::{ResolvedState, float_bits, gaborish};
+use super::{JxlEncMode, JxlEncoderConfig};
+use crate::resolved_state::{float_bits, gaborish};
 use alloc::{borrow::Cow, vec::Vec};
-use core::hash::Hasher;
 use jxl_encoder::codec::resolve_effort;
 use jxl_encoder::{EncodeMode, ProgressiveMode, calibrated_jxl_quality, quality_to_distance};
 use zencodec::ImageFormat;
 use zencodec::encode::{
     ConflictPolicy, ConflictResolution, CustomCodecParams, CustomParamsError, DecodeComplexity,
-    DecodeComplexityError, DecodeComplexityOption, Effort, EffortError, EffortStep, EffortSupport,
+    DecodeComplexityError, DecodeComplexityOption, Effort, EffortError, EffortSupport,
     EncodeParams, EncodeParamsError, EncoderConfig, Fidelity, FidelityTargetError, LossyTarget,
     OperatingPoint, ResolutionAdjustment, ResolutionAxis, custom_params_eq,
 };
-use zencodec::estimate::{ContentClass, ImageCharacteristics};
+use zencodec::estimate::ImageCharacteristics;
 
 const PRACTICAL: [i32; 2] = [1, 10];
 const ARCHIVAL: f32 = 1.5;
@@ -217,32 +216,9 @@ pub(super) fn decode_tier(native: u8) -> DecodeComplexity {
     }
 }
 
-fn effort_step(native: i32, lossless: bool, label: &'static str) -> EffortStep {
-    EffortStep::new(Effort::Fixed(to_level(native, lossless)), label)
-        .with_native_effort(native)
-        .with_archival(native > 10)
-}
-
 impl JxlEncoderConfig {
     pub(super) fn effort_support(&self) -> EffortSupport {
-        let max = max_effort(self.lossless);
-        let mut steps = Vec::from([
-            effort_step(1, self.lossless, "Fastest"),
-            effort_step(3, self.lossless, "Fast"),
-            effort_step(6, self.lossless, "Balanced"),
-            effort_step(7, self.lossless, "Encoder default"),
-            effort_step(8, self.lossless, "High"),
-            effort_step(10, self.lossless, "Maximum practical"),
-            effort_step(11, self.lossless, "Extended search"),
-        ]);
-        if max == 13 {
-            steps.push(effort_step(12, self.lossless, "Multi-seed search"));
-        }
-        steps.push(effort_step(max, self.lossless, "Archival"));
-        EffortSupport::new(steps)
-            .with_max_fixed(Some(ARCHIVAL))
-            .with_native_range([1, max])
-            .with_adaptive(true)
+        self.mode.native_codec_config().supported_efforts()
     }
 
     pub(super) fn check_native_effort(&self, effort: Effort) -> Result<(), EffortError> {
@@ -250,11 +226,9 @@ impl JxlEncoderConfig {
     }
 
     pub(super) fn decode_options(&self) -> Cow<'static, [DecodeComplexityOption]> {
-        if self.lossless {
-            Cow::Borrowed(&MODULAR_DECODE)
-        } else {
-            Cow::Borrowed(&VARDCT_DECODE)
-        }
+        self.mode
+            .native_codec_config()
+            .supported_decode_complexities()
     }
 
     pub(super) fn apply_params(
@@ -561,19 +535,21 @@ impl JxlEncoderConfig {
         Ok(self)
     }
 
-    pub(super) fn operating_point(&self, image: &ImageCharacteristics) -> OperatingPoint {
+    pub(super) fn operating_point(
+        &self,
+        image: &ImageCharacteristics,
+    ) -> Result<OperatingPoint, EncodeParamsError> {
         let pixels = image
             .pixels()
             .saturating_mul(u64::from(image.frame_count()));
         let mode = self.mode.for_pixels(self.effort_request, pixels);
-        let tier = decode_tier(self.faster_decoding);
+        let native = mode.native_codec_config();
+        let evidence = native.try_resolve_operating_point(image)?;
         let mut custom = JxlCustomParams::new()
             .with_lossless(self.lossless)
             .with_faster_decoding(self.faster_decoding);
-        let (fidelity, state) = match mode.as_ref() {
-            JxlEncMode::Lossless(config) => {
-                (Fidelity::Lossless, ResolvedState::Modular(config, true))
-            }
+        let fidelity = match mode.as_ref() {
+            JxlEncMode::Lossless(_) => Fidelity::Lossless,
             JxlEncMode::Lossy(config) => {
                 custom = custom
                     .with_distance(config.distance())
@@ -583,39 +559,23 @@ impl JxlEncoderConfig {
                 if let Some(enabled) = gaborish(config) {
                     custom = custom.with_gaborish(enabled);
                 }
-                (
-                    Fidelity::butteraugli(config.distance()),
-                    ResolvedState::VarDct(config, false),
-                )
+                Fidelity::butteraugli(config.distance())
             }
         };
         let effort = i32::from(mode.native_effort());
-        custom = custom.with_effort(effort);
-        let format = image.pixel_format();
-        let mut color = format
-            .color()
-            .clone()
-            .with_alpha(zenpixels::AlphaMode::None);
-        strip_diffuse_white(&mut color);
-        let gray = matches!(
-            format.layout().order(),
-            zenpixels::ChannelOrder::Gray | zenpixels::ChannelOrder::GrayAlpha
-        );
-        let default_color =
-            default_pixel_color(gray, format.layout().sample() == zenpixels::SampleType::F32);
-        let fingerprint = state
-            .fingerprint(
-                (color != default_color).then_some(&color),
-                self.gain_map().map(|gm| gm.jhgm_payload.as_slice()),
-            )
-            .finish();
-        let mut point = OperatingPoint::new(tier)
+        let fingerprint = match self.gain_map() {
+            Some(gain) => native.resolved_fingerprint(image, Some(&gain.jhgm_payload)),
+            None => evidence
+                .resolved_fingerprint()
+                .expect("native operating points have a settings fingerprint"),
+        };
+        let mut point = OperatingPoint::new(decode_tier(self.faster_decoding))
             .with_resolved_fingerprint(fingerprint)
             .with_effective_fidelity(fidelity)
             .with_effective_effort(Effort::CodecSpecific(effort))
             .with_effective_native_effort(effort)
             .with_effective_decode_level(i32::from(self.faster_decoding))
-            .with_resolved_custom(custom);
+            .with_resolved_custom(custom.with_effort(effort));
         if let Some(fidelity) = self.resolved_target_fidelity() {
             point = point.with_requested_fidelity(fidelity);
         }
@@ -631,41 +591,22 @@ impl JxlEncoderConfig {
         if let Some(request) = self.decode_request {
             point = point.with_requested_decode_complexity(request);
         }
-        let graphic = matches!(
-            image.content_class(),
-            Some(ContentClass::Graphic | ContentClass::Text)
-        );
-        let level = usize::from(self.faster_decoding);
-        let (decode_cost, size) = match (self.lossless, graphic) {
-            (true, true) => (MODULAR_GRAPHIC_COST[level], MODULAR_GRAPHIC_SIZE[level]),
-            (true, false) => (MODULAR_PHOTO_COST[level], MODULAR_PHOTO_SIZE[level]),
-            (false, true) => (VARDCT_GRAPHIC_COST[level], VARDCT_GRAPHIC_SIZE[level]),
-            (false, false) => (VARDCT_PHOTO_COST[level], VARDCT_PHOTO_SIZE[level]),
-        };
-        point = point.with_decode_cost(decode_cost);
-
-        // The size ratios hold effort and fidelity fixed. Report them only
-        // in the measured region, where decode tools are the variable.
-        let baseline_tools = self.lossy_config().is_none_or(|c| {
-            c.distance() == 1.0
-                && !c.noise()
-                && c.progressive() == ProgressiveMode::Single
-                && c.epf_level() == -1
-                && self.gaborish.is_none_or(|enabled| {
+        if let Some(cost) = evidence.decode_cost() {
+            point = point.with_decode_cost(cost);
+        }
+        if let Some(size) = evidence.relative_file_size()
+            && self.lossy_config().is_none_or(|config| {
+                self.gaborish.is_none_or(|enabled| {
                     enabled
-                        == jxl_encoder::LossyConfig::new(c.distance())
-                            .with_effort(c.effort())
+                        == jxl_encoder::LossyConfig::new(config.distance())
+                            .with_effort(config.effort())
                             .gaborish()
                 })
-                && c.alpha_distance().is_none()
-        });
-        if effort == 7
-            && baseline_tools
-            && *image.pixel_format() == zenpixels::PixelFormat::RGB8_SRGB
+            })
         {
             point = point.with_relative_file_size(size);
         }
-        point
+        Ok(point)
     }
 }
 
@@ -695,48 +636,31 @@ fn distance_for_fidelity(fidelity: Fidelity) -> Option<f32> {
     }
 }
 
-// Rounded medians for native tiers 0 through 4. Three CLIC photographs and
-// three GB82 screenshots, RGB8 at 1024², effort 7, VarDCT distance 1.0.
-// CPU ratios use single-threaded libjxl 0.13 / libjpeg-turbo 3.2.1 baseline
-// 4:2:0 JPEG at quality 85, including RGB8 output. Size is relative to tier 0.
-const VARDCT_PHOTO_COST: [f32; 5] = [4.5, 4.3, 3.8, 3.8, 3.5];
-const VARDCT_GRAPHIC_COST: [f32; 5] = [5.8, 5.4, 4.2, 4.3, 3.6];
-const MODULAR_PHOTO_COST: [f32; 5] = [40.0, 21.0, 22.0, 6.6, 5.3];
-const MODULAR_GRAPHIC_COST: [f32; 5] = [44.0, 27.0, 26.0, 8.6, 6.7];
-const VARDCT_PHOTO_SIZE: [f32; 5] = [1.0, 1.016, 1.013, 1.014, 1.024];
-const VARDCT_GRAPHIC_SIZE: [f32; 5] = [1.0, 0.994, 1.216, 1.216, 0.917];
-const MODULAR_PHOTO_SIZE: [f32; 5] = [1.0, 1.051, 1.057, 1.175, 1.148];
-const MODULAR_GRAPHIC_SIZE: [f32; 5] = [1.0, 1.366, 1.388, 1.887, 1.973];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolved_state::ResolvedState;
+    use core::hash::Hasher;
+    use zenpixels::{AlphaMode, ChannelOrder, Primaries, SampleType, Transfer};
 
-const VARDCT_DECODE: [DecodeComplexityOption; 4] = [
-    DecodeComplexityOption::new(DecodeComplexity::Fastest, "Smaller transforms; no gaborish")
-        .with_native_level(4)
-        .with_decode_cost(VARDCT_PHOTO_COST[4]),
-    DecodeComplexityOption::new(
-        DecodeComplexity::Fast,
-        "Smaller groups and transform search",
-    )
-    .with_native_level(2)
-    .with_decode_cost(VARDCT_PHOTO_COST[2]),
-    DecodeComplexityOption::new(DecodeComplexity::Normal, "Simpler entropy contexts")
-        .with_native_level(1)
-        .with_decode_cost(VARDCT_PHOTO_COST[1]),
-    DecodeComplexityOption::new(DecodeComplexity::Unconstrained, "Default VarDCT")
-        .with_native_level(0)
-        .with_decode_cost(VARDCT_PHOTO_COST[0]),
-];
-
-const MODULAR_DECODE: [DecodeComplexityOption; 4] = [
-    DecodeComplexityOption::new(DecodeComplexity::Fastest, "Static gradient trees; no LZ77")
-        .with_native_level(4)
-        .with_decode_cost(MODULAR_PHOTO_COST[4]),
-    DecodeComplexityOption::new(DecodeComplexity::Fast, "Small groups and simpler trees")
-        .with_native_level(2)
-        .with_decode_cost(MODULAR_PHOTO_COST[2]),
-    DecodeComplexityOption::new(DecodeComplexity::Normal, "No weighted predictor")
-        .with_native_level(1)
-        .with_decode_cost(MODULAR_PHOTO_COST[1]),
-    DecodeComplexityOption::new(DecodeComplexity::Unconstrained, "Default Modular")
-        .with_native_level(0)
-        .with_decode_cost(MODULAR_PHOTO_COST[0]),
-];
+    #[test]
+    fn native_fingerprint_matches_legacy_colored_gain_map() {
+        let gain_map = [2, 4, 6, 8];
+        let format = super::super::rgb_format(
+            SampleType::U8,
+            ChannelOrder::Rgb,
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            AlphaMode::None,
+        );
+        let image = ImageCharacteristics::new(96, 80, format.clone());
+        let template = JxlEncoderConfig::new().with_gain_map(gain_map.to_vec());
+        let color = format.color();
+        let expected = ResolvedState::VarDct(template.lossy_config().unwrap(), false)
+            .fingerprint(Some(color), Some(&gain_map))
+            .finish();
+        let point = template.try_resolve_operating_point(&image).unwrap();
+        assert_eq!(point.requested_fidelity(), None);
+        assert_eq!(point.resolved_fingerprint(), Some(expected));
+    }
+}
