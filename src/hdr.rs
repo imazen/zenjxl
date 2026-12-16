@@ -40,24 +40,7 @@ pub(crate) fn decode(payload: &[u8]) -> Option<HdrMetadata> {
 
 /// Read a bounded HDR box without scanning or allocating codestream payloads.
 pub(crate) fn from_container(data: &[u8]) -> Option<HdrMetadata> {
-    let mut boxes = data.strip_prefix(b"\0\0\0\x0cJXL \r\n\x87\n")?;
-    while let Some((head, _)) = boxes.split_first_chunk::<8>() {
-        let size = u32::from_be_bytes(head[..4].try_into().unwrap());
-        let (len, header) = match size {
-            0 => (boxes.len(), 8),
-            1 => {
-                let extended = boxes.get(8..)?.first_chunk::<8>()?;
-                (usize::try_from(u64::from_be_bytes(*extended)).ok()?, 16)
-            }
-            n => (n as usize, 8),
-        };
-        let payload = boxes.get(header..len)?;
-        if &head[4..] == b"hCdR"
-            && let Some(hdr) = decode(payload)
-        {
-            return Some(hdr);
-        }
-        boxes = boxes.get(len..)?;
-    }
-    None
+    crate::decode::probe_boxes(data)
+        .filter(|item| item.kind() == *b"hCdR")
+        .find_map(|item| decode(item.payload()))
 }

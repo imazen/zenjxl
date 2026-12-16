@@ -248,6 +248,19 @@ impl JxlLimits {
 
 use jxl::api::{JxlPrimaries, JxlTransferFunction, JxlWhitePoint};
 
+/// Borrow the valid prefix of physical boxes for inexpensive metadata probes.
+pub(crate) fn probe_boxes(data: &[u8]) -> impl Iterator<Item = jxl::api::JxlBox<'_>> {
+    jxl::api::JxlBoxes::new(data)
+        .into_iter()
+        .flatten()
+        .map_while(|item| {
+            let item = item.ok()?;
+            // The probe has always stopped at an extended length of zero.
+            let extended_zero = item.extends_to_end() && item.bytes().starts_with(&[0, 0, 0, 1]);
+            (!extended_zero).then_some(item)
+        })
+}
+
 pub(crate) fn map_err(e: jxl::api::Error) -> JxlError {
     // Surface a policy rejection as a dedicated variant so callers can match on
     // it without string-matching the decoder error. The decoder raises this when

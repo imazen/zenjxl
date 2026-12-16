@@ -112,36 +112,14 @@ const MAX_PROBE_METADATA_BOX: usize = 16 * 1024 * 1024;
 /// Returns `(trailing_exif, trailing_xmp, has_trailing_brob)` using last-box-wins
 /// precedence matching `decode()`.
 fn scan_trailing_raw_metadata_boxes(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
-    let Some(mut boxes) = data.strip_prefix(b"\0\0\0\x0cJXL \r\n\x87\n") else {
-        return (None, None, false);
-    };
     let mut seen_codestream = false;
     let mut exif = None;
     let mut xmp = None;
     let mut has_trailing_brob = false;
 
-    while let Some((head, _)) = boxes.split_first_chunk::<8>() {
-        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-        let box_type = [head[4], head[5], head[6], head[7]];
-        let (len, header) = match size {
-            0 => (boxes.len(), 8),
-            1 => {
-                let Some(extended) = boxes.get(8..).and_then(|rest| rest.first_chunk::<8>()) else {
-                    break;
-                };
-                let Ok(len) = usize::try_from(u64::from_be_bytes(*extended)) else {
-                    break;
-                };
-                (len, 16)
-            }
-            n => (n as usize, 8),
-        };
-        if len < header {
-            break;
-        }
-        let Some(payload) = boxes.get(header..len) else {
-            break;
-        };
+    for item in probe_boxes(data) {
+        let box_type = item.kind();
+        let payload = item.payload();
         if matches!(&box_type, b"jxlc" | b"jxlp") {
             seen_codestream = true;
         } else if seen_codestream {
@@ -164,10 +142,6 @@ fn scan_trailing_raw_metadata_boxes(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec
                 _ => {}
             }
         }
-        let Some(rest) = boxes.get(len..) else {
-            break;
-        };
-        boxes = rest;
     }
 
     (exif, xmp, has_trailing_brob)
