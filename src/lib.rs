@@ -130,6 +130,7 @@ pub use jxl::api::JxlCodestreamLevel;
 #[cfg(feature = "encode")]
 pub use jxl_encoder::{
     EncodeAdmission, LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode, ResolvedEncodeJob,
+    SizeTargetOutcome,
 };
 
 // Re-export container utilities and quality mapping. jxl-encoder 0.4.0 (#76)
