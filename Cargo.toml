@@ -41,10 +41,10 @@ jxl-encoder = { version = "0.4.0", optional = true, default-features = false, fe
 # Unpublished paired contract and native backends, pinned for reproducible CI.
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "5f574e9e22f911d7b8b3be672c70ed2372f6efbd" }
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "ad1fe063e3c393a27b121d89d97cdbf7f64411d4" }
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "34427c0d7a7a9533d39fc00f3a5278f3ee74339b" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "e8ea4fc0535fd1cf1a1858d314efa33fc00d30d2" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
