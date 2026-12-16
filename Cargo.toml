@@ -34,10 +34,6 @@ zenpixels = { version = ">=0.6.0, <0.8.0", default-features = false, features = 
 zenpixels-convert = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
 jxl = { version = "0.4.0", package = "zenjxl-decoder", optional = true }
 jxl-encoder = { version = "0.4.0", optional = true, default-features = false, features = ["std", "convenience"] }
-# Source-quality detection (header-only) for the inferred-target floor predictor
-# (jpeg-lossy feature). That feature explicitly enables zenjpeg metadata
-# for its quality probe; default features remain disabled.
-zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 # Gain-map reconstruction (`reconstruct-hdr`) uses `zenpixels-convert/gainmap`
 # with ISO 21496-1 parameter parsing from `zenmeta`.
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
@@ -47,7 +43,7 @@ zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 [patch.crates-io]
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "02a1653a5577902c37d7736f694e6babf87c565c" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "c0f74f181445786444e566028470a4179699dedf" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
@@ -99,16 +95,8 @@ encode = ["dep:jxl-encoder"]
 # many encode tasks in parallel.
 parallel = ["encode", "jxl-encoder/parallel", "jxl-encoder/parallel-tree-learning"]
 butteraugli-loop = ["encode", "jxl-encoder/butteraugli-loop"]
-# Lossy JPEG -> JXL recompression to a quality target (PreserveJxl closed loop).
-# Needs both encode (jxl-encoder's coefficient-domain coarsener, behind its
-# `jpeg-reencoding` feature) AND decode (to score each candidate in-process).
-# Metric-agnostic: the caller supplies a scorer callback over decoded RGB8.
-# zenjpeg provides the source-ICC extractor (`extract_icc_profile`, a pure
-# APP2 byte-scanner) so the Reencode path preserves a wide-gamut source's color
-# profile instead of silently relabeling it sRGB. (No `zenjpeg/moxcms` needed — the
-# extractor does no color management.) zenjpeg 0.9.0 dropped the `decoder` feature
-# (decoding is now unconditional), so it's no longer requested here.
-jpeg-lossy = ["encode", "decode", "jxl-encoder/jpeg-reencoding", "dep:zenjpeg", "zenjpeg/metadata", "dep:imgref"]
+# The native encoder owns JPEG quality targeting. The facade renders candidates.
+jpeg-lossy = ["encode", "decode", "jxl-encoder/jpeg-lossy"]
 # Expert / unstable: forwards jxl-encoder's `__expert` feature so picker
 # training and codec calibration sweeps can apply
 # `LossyConfig::with_internal_params(LossyInternalParams)` /
