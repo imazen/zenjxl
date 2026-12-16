@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenjxl.txt 110 lines (supported surface) | zenjxl.features.txt 97 added (features: butteraugli-loop,cms,collections,decode,encode,inventory,jpeg-lossy,metadata-rewrite,parallel,reconstruct-hdr,threads,zencodec) | zenjxl.internal.txt 234 lines (10 hidden + 398 excluded-feature)
+# files: zenjxl.txt 111 lines (supported surface) | zenjxl.features.txt 97 added (features: butteraugli-loop,cms,collections,decode,encode,inventory,jpeg-lossy,metadata-rewrite,parallel,reconstruct-hdr,threads,zencodec) | zenjxl.internal.txt 234 lines (10 hidden + 398 excluded-feature)
 
 ## summary
 #
@@ -15,15 +15,15 @@
 #   free functions                              5
 #   struct fields                              38
 #   enum variants                              25
-#   re-exports                                 22
+#   re-exports                                 23
 #   trait roster entries (type × trait)        27
 #   auto-trait-complete types                   5
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                           99
+#   (root)                          100
 
-## items (99 lines)
+## items (100 lines)
 
 pub mod zenjxl
 pub use EncodeAdmission
@@ -38,6 +38,7 @@ pub use LossyConfig
 pub use PixelLayout
 pub use ProgressiveMode
 pub use ResolvedEncodeJob
+pub use SizeTargetOutcome
 pub use calibrated_jxl_quality
 pub use encode_bgra8
 pub use encode_bgra8_lossless
