@@ -15,19 +15,21 @@
 #   free functions                              5
 #   inherent methods                           27
 #   struct fields                              10
-#   re-exports                                  5
+#   re-exports                                  7
 #   trait roster entries (type × trait)        30
 #   auto-trait-complete types                   6
 #   auto-trait exceptions                       9
 #
 # per-module pub lines:
-#   (root)                           51
+#   (root)                           53
 #   collection                       12
 #   jpeg_lossy                        9
 #   metadata                          1
 
-## items (73 lines)
+## items (75 lines)
 
+pub use native_decoder
+pub use native_encoder
 pub mod collection
 pub struct collection::JxlCollectionConfig
 pub const fn collection::JxlCollectionConfig::new(usize, u64) -> Self
