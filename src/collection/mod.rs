@@ -6,6 +6,9 @@
 //! does not silently download or stage a positioned source. Returned images own
 //! their F32 samples and actual output color interpretation.
 //!
+//! Match `AuxiliaryKind::SpotColor(ink)` and check `ink.contribution()` before rendering.
+//! The source coordinates and solidity in `ink.interpretation()` retain their
+//! native composition context. The returned pixel format alone cannot interpret them.
 //! Presentations render spot colors. Raw layers retain unrendered spot channels,
 //! native blend/reference facts and signed placement; they are not flattened
 //! previews. Both preserve stored orientation. Regions and child discovery are

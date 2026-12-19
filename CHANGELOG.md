@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Collection output keeps spot RGB and solidity separate from alpha. Inspect the retained ink to see whether the returned primary already includes its contribution.
+
 - Enable multicore encoding (`parallel`) and decoding (`threads`) by default.
   Automatic lossless tree selection at efforts 1–7 can change file size with
   worker count. Disable defaults and select `encode,decode,cms` for the
