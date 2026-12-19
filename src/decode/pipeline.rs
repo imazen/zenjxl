@@ -673,29 +673,29 @@ pub(crate) fn finish_decoded_frame(
             {
                 return Err(error.map_error(map_err));
             }
-            Err(error)
+            Err(error) => {
                 if matches!(error.error(), jxl::api::Error::InvalidBox)
                     && let Some((data, options, admission)) = trailing_scan
-                    && let Some(offset) = terminal_unbounded_auxiliary(data) =>
-            {
-                // The native frame reader now leaves these boxes to the drain.
-                // Replay the prefix to tell a rejected auxiliary box from any
-                // earlier malformed trailer, which still ends the walk quietly.
-                match scan_trailing_boxes(&data[..offset], options, admission, step_stop) {
-                    Ok(_) => return Err(error.map_error(map_err)),
-                    Err(replay)
-                        if matches!(
-                            replay.error(),
-                            JxlError::Cancelled(_) | JxlError::LimitExceeded(..)
-                        ) || matches!(replay.error(), JxlError::Decode(inner)
-                            if inner.kind() == jxl::api::ErrorClass::LimitExceeded) =>
-                    {
-                        return Err(replay);
+                    && let Some(offset) = terminal_unbounded_auxiliary(data)
+                {
+                    // The native frame reader now leaves these boxes to the drain.
+                    // Replay the prefix to tell a rejected auxiliary box from any
+                    // earlier malformed trailer, which still ends the walk quietly.
+                    match scan_trailing_boxes(&data[..offset], options, admission, step_stop) {
+                        Ok(_) => return Err(error.map_error(map_err)),
+                        Err(replay)
+                            if matches!(
+                                replay.error(),
+                                JxlError::Cancelled(_) | JxlError::LimitExceeded(..)
+                            ) || matches!(replay.error(), JxlError::Decode(inner)
+                                if inner.kind() == jxl::api::ErrorClass::LimitExceeded) =>
+                        {
+                            return Err(replay);
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
                 }
             }
-            Err(_) => {}
         }
     }
 
