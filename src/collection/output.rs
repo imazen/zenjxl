@@ -101,16 +101,19 @@ pub(super) fn adopt(
         let kind = match ec.ec_type {
             ExtraChannel::Alpha => AuxiliaryKind::Alpha(alpha_mode(ec.alpha_associated)),
             ExtraChannel::Depth => AuxiliaryKind::Depth,
-            ExtraChannel::SpotColor => AuxiliaryKind::SpotColor {
-                linear_rgba: details
+            ExtraChannel::SpotColor => {
+                let [r, g, b, solidity] = details
                     .spot_color
-                    .ok_or_else(|| Error::other("spot channel is missing source RGBA"))?,
-                contribution: if spot_colors_rendered {
+                    .ok_or_else(|| Error::other("missing spot color parameters"))?;
+                let contribution = if spot_colors_rendered {
                     ColorContribution::Applied
                 } else {
                     ColorContribution::Separate
-                },
-            },
+                };
+                let ink = zenpixels::SpotColor::source_rgb([r, g, b], solidity, contribution)
+                    .ok_or_else(|| Error::other("invalid spot color parameters"))?;
+                AuxiliaryKind::SpotColor(ink)
+            }
             ExtraChannel::SelectionMask => AuxiliaryKind::SelectionMask,
             ExtraChannel::Black => AuxiliaryKind::Black { inverted: true },
             ExtraChannel::CFA => AuxiliaryKind::Cfa {
