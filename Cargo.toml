@@ -42,13 +42,13 @@ jxl-encoder = { version = "0.4.0", optional = true, default-features = false, fe
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "ad1fe063e3c393a27b121d89d97cdbf7f64411d4" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "b2506fad24969c44d4bf2ddeafa0ddcf3c0a4138" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "b2506fad24969c44d4bf2ddeafa0ddcf3c0a4138" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "e8ea4fc0535fd1cf1a1858d314efa33fc00d30d2" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "709fdeb03d48541615361a02e83fed529b68f646" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "709fdeb03d48541615361a02e83fed529b68f646" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "709fdeb03d48541615361a02e83fed529b68f646" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 
 [dev-dependencies]
 # Raw-frame capture + lazy symbolization for the per-site allocation profiler

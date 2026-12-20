@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Collection output keeps spot RGB and solidity separate from alpha. Inspect the retained ink to see whether the returned primary already includes its contribution.
+- Composited collections now return native CMYK with an inverted CMYK layout when the decoder retains the black channel. Black and any alpha remain available as separate planes. Check `ColorContribution` before rendering retained spot colors.
 
 - Enable multicore encoding (`parallel`) and decoding (`threads`) by default.
   Automatic lossless tree selection at efforts 1–7 can change file size with
