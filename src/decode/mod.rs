@@ -248,6 +248,19 @@ impl JxlLimits {
 
 use jxl::api::{JxlPrimaries, JxlTransferFunction, JxlWhitePoint};
 
+/// Borrow the valid prefix of physical boxes for inexpensive metadata probes.
+pub(crate) fn probe_boxes(data: &[u8]) -> impl Iterator<Item = jxl::api::JxlBox<'_>> {
+    jxl::api::JxlBoxes::new(data)
+        .into_iter()
+        .flatten()
+        .map_while(|item| {
+            let item = item.ok()?;
+            // The probe has always stopped at an extended length of zero.
+            let extended_zero = item.extends_to_end() && item.bytes().starts_with(&[0, 0, 0, 1]);
+            (!extended_zero).then_some(item)
+        })
+}
+
 pub(crate) fn map_err(e: jxl::api::Error) -> JxlError {
     // Surface a policy rejection as a dedicated variant so callers can match on
     // it without string-matching the decoder error. The decoder raises this when
@@ -257,6 +270,22 @@ pub(crate) fn map_err(e: jxl::api::Error) -> JxlError {
     }
     if let Some(reason) = e.stop_reason() {
         return JxlError::Cancelled(reason);
+    }
+    if let jxl::api::Error::LimitExceeded {
+        resource: axis @ ("width" | "height"),
+        actual,
+        limit,
+    } = &e
+    {
+        let kind = if *axis == "width" {
+            zencodec::errors::LimitKind::Width
+        } else {
+            zencodec::errors::LimitKind::Height
+        };
+        return JxlError::LimitExceeded(
+            alloc::format!("{axis} {actual} exceeds limit {limit}"),
+            kind,
+        );
     }
     JxlError::Decode(e)
 }
@@ -352,14 +381,6 @@ impl CodestreamAdmission {
             Self::Animation(None) => JxlCodestreamLevel::Level5,
         }
     }
-
-    fn is_animation(self) -> bool {
-        match self {
-            Self::Still(_) => false,
-            #[cfg(feature = "zencodec")]
-            Self::Animation(_) => true,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -398,20 +419,22 @@ impl HeaderAdmission<'_> {
         step_stop: Option<&dyn enough::Stop>,
     ) -> Result<(), At<JxlError>> {
         let lim = options.limits_mut();
-        lim.set_max_codestream_level(self.mode.level());
-        #[cfg(feature = "zencodec")]
-        if let CodestreamAdmission::Animation(Some(headers)) = self.mode {
-            let headers = headers.get();
-            lim.set_max_frame_headers(Some(
-                lim.max_frame_headers().unwrap_or(headers).min(headers),
-            ));
-        }
-        if lim.max_codestream_level() == JxlCodestreamLevel::Level10 {
-            let max_pixels = 1 << 28;
-            lim.set_max_pixels(Some(lim.max_pixels().unwrap_or(max_pixels).min(max_pixels)));
-            lim.set_max_extra_channels(Some(lim.max_extra_channels().unwrap_or(4).min(4)));
-            let max_icc = 1 << 22;
-            lim.set_max_icc_size(Some(lim.max_icc_size().unwrap_or(max_icc).min(max_icc)));
+        match self.mode {
+            CodestreamAdmission::Still(level) => {
+                *lim = lim.clone().with_still_codestream_level(level);
+            }
+            #[cfg(feature = "zencodec")]
+            CodestreamAdmission::Animation(Some(headers)) => {
+                *lim = lim.clone().with_level10_animation(headers);
+                let headers = headers.get();
+                lim.set_max_frame_headers(Some(
+                    lim.max_frame_headers().unwrap_or(headers).min(headers),
+                ));
+            }
+            #[cfg(feature = "zencodec")]
+            CodestreamAdmission::Animation(None) => {
+                lim.set_max_codestream_level(JxlCodestreamLevel::Level5);
+            }
         }
         if let Some(limits) = self.limits {
             if let Some(len) = known_input_len {
@@ -500,7 +523,7 @@ fn read_native_header(
 
 pub(crate) fn read_header(
     input: &mut &[u8],
-    make_options: impl Fn() -> JxlDecoderOptions,
+    make_options: impl FnOnce() -> JxlDecoderOptions,
     admission: Option<HeaderAdmission<'_>>,
 ) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
     read_header_with_stop(input, make_options, admission, None)
@@ -508,7 +531,7 @@ pub(crate) fn read_header(
 
 pub(crate) fn read_header_with_stop(
     input: &mut &[u8],
-    make_options: impl Fn() -> JxlDecoderOptions,
+    make_options: impl FnOnce() -> JxlDecoderOptions,
     admission: Option<HeaderAdmission<'_>>,
     step_stop: Option<&dyn enough::Stop>,
 ) -> Result<JxlDecoder<WithImageInfo>, At<JxlError>> {
@@ -518,29 +541,7 @@ pub(crate) fn read_header_with_stop(
     };
     rule.configure_stream(&mut options, Some(input.len() as u64), step_stop)?;
     let stop = options.pulse().clone();
-    let decoder = if rule.mode.level() == JxlCodestreamLevel::Level10 {
-        let original = *input;
-        let max_frame_headers = options.limits().max_frame_headers();
-        let decoder = read_native_header_with_stop(input, options, step_stop)?;
-        if decoder.basic_info().animation.is_some() != rule.mode.is_animation() {
-            drop(decoder);
-            *input = original;
-            let mut strict = make_options();
-            // Both attempts stop at image-info, before parsing any frame header.
-            // Keep the handle's effective header ceiling when tightening conformance.
-            strict.limits_mut().set_max_frame_headers(max_frame_headers);
-            HeaderAdmission {
-                mode: CodestreamAdmission::Still(JxlCodestreamLevel::Level5),
-                ..rule
-            }
-            .configure_stream(&mut strict, Some(input.len() as u64), step_stop)?;
-            read_native_header_with_stop(input, strict, step_stop)?
-        } else {
-            decoder
-        }
-    } else {
-        read_native_header_with_stop(input, options, step_stop)?
-    };
+    let decoder = read_native_header_with_stop(input, options, step_stop)?;
     stop.check()
         .map_err(|reason| whereat::at!(JxlError::Cancelled(reason)))?;
     if let Some(step) = step_stop {

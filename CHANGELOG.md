@@ -2,15 +2,29 @@
 
 ## [Unreleased]
 
+- Composited collections now return native CMYK with an inverted CMYK layout when the decoder retains the black channel. Black and any alpha remain available as separate planes. Check `ColorContribution` before rendering retained spot colors.
+
 - Enable multicore encoding (`parallel`) and decoding (`threads`) by default.
   Automatic lossless tree selection at efforts 1–7 can change file size with
   worker count. Disable defaults and select `encode,decode,cms` for the
   previous feature set.
 
+- The `encode` feature re-exports the native `EncodeAdmission` and
+  `ResolvedEncodeJob` types for still requests. Admission reports the
+  selected workers and memory estimate used by the bound job. These
+  types require the paired encoder development revision.
+
 ### QUEUED BREAKING CHANGES
 
-- Use jxl-encoder 0.5.0 at `6618b8e3` to share the pixel 0.6 Orientation
-  and gain-map metadata contract across the zencodec and JPEG-lossy paths.
+- Use the paired jxl-encoder development revision for RGB8 lossless trials.
+  It shares the pixel 0.6 orientation and gain-map metadata types with the
+  zencodec and JPEG-lossy adapters. Registry jxl-encoder 0.4.0 lacks the trial
+  helper. Development consumers need the encoder patch from this workspace
+  until a compatible release is available.
+- The expert sweep identifier `prog2` keeps the precision-split mode, now
+  called `Quantized3Pass` instead of `DcVlfLfAc`. The encoder update also
+  resolves Butteraugli 0.10 for the opt-in `butteraugli-loop` feature.
+  Lossy output bytes can change when that feature is enabled.
 
 - The zenpixels 0.6 cohort replaces `PixelBuffer`, `PixelSlice` and
   `PixelDescriptor` with `PixelBuf`, `PixelView` and `PixelFormat`.
@@ -23,6 +37,10 @@
 - `JxlAnimationFrameDecoder` is now `!Sync` (remaining `Send`, matching
   `JxlIncrementalDecoder`) because it holds a persistent native streaming
   decoder instead of buffering all frames eagerly.
+- The development graph pins the decoder source for native output-memory
+  reservations and estimates. Published `zenjxl-decoder` 0.4.0 lacks those
+  APIs. Separate development builds need the decoder patch from this workspace.
+
 - Updated `zenjxl-decoder` to published `0.4.0` (removed `[patch.crates-io]` git pins across `Cargo.toml`, `fuzz/Cargo.toml`, and `validation/collections/Cargo.toml`): migrated `StreamSliceInput` to the
   `no_std`-native `JxlBitstreamInput` signature, switched incremental batching
   to `StreamingMode`, imported `JxlDecoderInner` from `api::low_level`, and

@@ -797,3 +797,24 @@ fn encodes_math() {
         SweepBuilder::new(tiny_axes(), QualityGrid::ExplicitQuality(vec![50.0, 80.0])).plan();
     assert_eq!(plan.encodes(50, 4), plan.cells.len() * 200);
 }
+
+#[test]
+fn progressive_ids_preserve_precision_and_frequency_modes() {
+    use super::*;
+    let mut seen = alloc::collections::BTreeSet::new();
+    for (suffix, mode) in [
+        ("prog1", ProgressiveMode::QuantizedAcFullAc),
+        ("prog2", ProgressiveMode::Quantized3Pass),
+        ("spectral", ProgressiveMode::Spectral),
+        ("salience", ProgressiveMode::SalienceSpectral),
+    ] {
+        let base = format!("vd-e7_zen_def-{suffix}");
+        let variant = variant_from_cell_id(&format!("{base}_q85")).unwrap();
+        let SweepVariant::Lossy(v) = &variant else {
+            panic!("expected lossy cell");
+        };
+        assert_eq!(v.progressive, mode);
+        assert_eq!(v.base_id(), base);
+        assert!(seen.insert(fingerprint(&variant)));
+    }
+}

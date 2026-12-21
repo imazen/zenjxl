@@ -33,11 +33,7 @@ zenpixels = { version = ">=0.6.0, <0.8.0", default-features = false, features = 
 # Pixel orientation, HDR measurements, and export ICC profiles for the adapter.
 zenpixels-convert = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
 jxl = { version = "0.4.0", package = "zenjxl-decoder", optional = true }
-jxl-encoder = { version = "0.5.0", optional = true, default-features = false, features = ["std", "convenience"] }
-# Source-quality detection (header-only) for the inferred-target floor predictor
-# (jpeg-lossy feature). That feature explicitly enables zenjpeg metadata
-# for its quality probe; default features remain disabled.
-zenjpeg = { version = "0.9.0", optional = true, default-features = false }
+jxl-encoder = { version = "0.4.0", optional = true, default-features = false, features = ["std", "convenience"] }
 # Gain-map reconstruction (`reconstruct-hdr`) uses `zenpixels-convert/gainmap`
 # with ISO 21496-1 parameter parsing from `zenmeta`.
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
@@ -45,11 +41,11 @@ zenjpeg = { version = "0.9.0", optional = true, default-features = false }
 # Unpublished paired contract and native backends, pinned for reproducible CI.
 # Consumer roots must carry the matching patches until registry publication.
 [patch.crates-io]
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e8ea4d1fd72280b231a17f1468ef31deeec05423" }
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "7b806f0dd39cb1f9183e6ba25c7abda8a3db0c9a" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "006d464cae7c3116ccb275e0296fd0410a7395b1" }
 zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
-butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "855009f80a439653fe0ba1ffef7ba7ce654db063" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
@@ -84,10 +80,10 @@ imgref = "1.12.3"
 # Checked image collections; separate from metadata inventory and legacy decode jobs.
 collections = ["decode", "zencodec", "dep:bytemuck"]
 # Metadata rewriting does not require pixel decoding, encoding, or inventory.
-metadata-rewrite = ["dep:zenmeta", "zenmeta/rewrite", "zenmeta/gainmap"]
+metadata-rewrite = ["dep:zenmeta", "zenmeta/rewrite", "zenmeta/gainmap", "jxl?/metadata-rewrite"]
 default = ["encode", "decode", "cms", "parallel", "threads"]
 # Container inventory is optional; ordinary metadata decode stays available.
-inventory = ["zencodec", "decode"]
+inventory = ["zencodec", "decode", "jxl/inventory"]
 decode = ["dep:jxl", "jxl/brob", "dep:bytemuck"]
 # Pure-Rust Little CMS (`lcms`) default color management for XYB+ICC and CMYK.
 # Pluggable via `JxlDecoderConfig::with_cms`; disable with `default-features = false`.
@@ -100,16 +96,8 @@ encode = ["dep:jxl-encoder"]
 # many encode tasks in parallel.
 parallel = ["encode", "jxl-encoder/parallel", "jxl-encoder/parallel-tree-learning"]
 butteraugli-loop = ["encode", "jxl-encoder/butteraugli-loop"]
-# Lossy JPEG -> JXL recompression to a quality target (PreserveJxl closed loop).
-# Needs both encode (jxl-encoder's coefficient-domain coarsener, behind its
-# `jpeg-reencoding` feature) AND decode (to score each candidate in-process).
-# Metric-agnostic: the caller supplies a scorer callback over decoded RGB8.
-# zenjpeg provides the source-ICC extractor (`extract_icc_profile`, a pure
-# APP2 byte-scanner) so the Reencode path preserves a wide-gamut source's color
-# profile instead of silently relabeling it sRGB. (No `zenjpeg/moxcms` needed — the
-# extractor does no color management.) zenjpeg 0.9.0 dropped the `decoder` feature
-# (decoding is now unconditional), so it's no longer requested here.
-jpeg-lossy = ["encode", "decode", "jxl-encoder/jpeg-reencoding", "dep:zenjpeg", "zenjpeg/metadata", "dep:imgref"]
+# The native encoder owns JPEG quality targeting. The facade renders candidates.
+jpeg-lossy = ["encode", "decode", "jxl-encoder/jpeg-lossy"]
 # Expert / unstable: forwards jxl-encoder's `__expert` feature so picker
 # training and codec calibration sweeps can apply
 # `LossyConfig::with_internal_params(LossyInternalParams)` /
@@ -122,7 +110,7 @@ __expert = ["encode", "jxl-encoder/__expert", "dep:imgref"]
 # adapter's OrientationHint baking (`orient::apply_orientation`) and zenmeta
 # for ISO 21496-1 jhgm gain-map parsing; zencodec itself is a non-optional dep,
 # so this flag only toggles the trait-impl code.
-zencodec = ["dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
+zencodec = ["jxl-encoder?/zencodec", "jxl?/zencodec", "dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
 # Native HDR reconstruction for `GainMapRender::ReconstructHdr` (zencodec
 # adapter): SDR-base jhgm bundles get the gain map applied via
 # zenpixels-convert (`gainmap` feature) into linear f32/f16 output + CLL/MDCV
@@ -130,7 +118,7 @@ zencodec = ["dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
 # HDR signaling. Flips `DecodeCapabilities::reconstructs_hdr()` to true.
 # Without this feature, ReconstructHdr downgrades to surfacing Components per
 # the zencodec contract.
-reconstruct-hdr = ["zencodec", "decode", "zenpixels-convert/gainmap"]
+reconstruct-hdr = ["zencodec", "decode", "jxl/reconstruct-hdr", "zenpixels-convert/gainmap"]
 # Enable zennode node definitions (EncodeJxl, DecodeJxl)
 # zennode = ["dep:zennode"]
 
