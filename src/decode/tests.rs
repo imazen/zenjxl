@@ -2,6 +2,72 @@ extern crate std;
 
 use super::*;
 
+#[test]
+fn probe_box_walk_keeps_legacy_end_of_file_framing() {
+    let mut data = b"\0\0\0\x0cJXL \r\n\x87\n".to_vec();
+    data.extend_from_slice(&1u32.to_be_bytes());
+    data.extend_from_slice(b"xml ");
+    data.extend_from_slice(&19u64.to_be_bytes());
+    data.extend_from_slice(b"xmp");
+    let prefix = data.len();
+
+    for (short_size, long_size, expected) in [(0u32, None, 3usize), (1, Some(0u64), 2)] {
+        data.truncate(prefix);
+        data.extend_from_slice(&short_size.to_be_bytes());
+        data.extend_from_slice(b"hCdR");
+        if let Some(size) = long_size {
+            data.extend_from_slice(&size.to_be_bytes());
+        }
+        data.extend_from_slice(&[0x03, 0xe8, 0x01, 0x90]);
+        let boxes: Vec<_> = probe_boxes(&data).collect();
+        assert_eq!(boxes.len(), expected);
+        assert_eq!(boxes[1].kind(), *b"xml ");
+        assert_eq!(boxes[1].payload(), b"xmp");
+        if short_size == 0 {
+            assert_eq!(boxes[2].kind(), *b"hCdR");
+            assert_eq!(boxes[2].payload(), &[0x03, 0xe8, 0x01, 0x90]);
+        }
+    }
+}
+
+#[test]
+fn native_bounded_still_preserves_both_geometry_error_axes() {
+    use zencodec::errors::LimitKind;
+
+    // Bare headers with default metadata, one long axis and no frame payload.
+    let wide = [
+        0xff, 0x0a, 0x1e, 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff, 0x03, 0x30,
+    ];
+    let tall = [
+        0xff, 0x0a, 0xfe, 0xff, 0x7f, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x30,
+    ];
+    for (header, expected_kind, expected_text) in [
+        (
+            &wide[..],
+            LimitKind::Width,
+            "width 1048576 exceeds limit 262144",
+        ),
+        (
+            &tall[..],
+            LimitKind::Height,
+            "height 1048576 exceeds limit 262144",
+        ),
+    ] {
+        let error = probe_still_with_level(header, JxlCodestreamLevel::Level10).unwrap_err();
+        assert!(matches!(
+            error.error(),
+            JxlError::LimitExceeded(text, kind)
+                if *kind == expected_kind && text == expected_text
+        ));
+        assert!(matches!(
+            probe_still_with_level(header, JxlCodestreamLevel::Level5)
+                .unwrap_err()
+                .error(),
+            JxlError::Decode(jxl::api::Error::ImageDimensionTooLarge(1_048_576))
+        ));
+    }
+}
+
 #[cfg(feature = "zencodec")]
 #[test]
 fn level10_animation_intersects_native_header_cap_including_zero() {

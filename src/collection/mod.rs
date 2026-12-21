@@ -6,6 +6,10 @@
 //! does not silently download or stage a positioned source. Returned images own
 //! their F32 samples and actual output color interpretation.
 //!
+//! Check `contribution` in `AuxiliaryKind::SpotColor { linear_rgba, contribution }`
+//! before rendering. The four source parameters are `[r, g, b, solidity]` in the codec’s
+//! composition context. Solidity is independent of display alpha. For native CMYK,
+//! the packed primary includes black and any alpha remains a separate plane.
 //! Presentations render spot colors. Raw layers retain unrendered spot channels,
 //! native blend/reference facts and signed placement; they are not flattened
 //! previews. Both preserve stored orientation. Regions and child discovery are

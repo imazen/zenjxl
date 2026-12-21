@@ -328,3 +328,24 @@ fn reencode_untagged_jpeg_stays_srgb() {
         "untagged Reencode must signal the same sRGB as untagged Coarsen"
     );
 }
+
+#[test]
+fn permissive_reencode_target_keeps_the_native_distance_in_range() {
+    let output = recompress_jpeg_lossy(
+        TINY_JPEG,
+        JpegRecompressMethod::Reencode,
+        f32::MAX,
+        false,
+        &mse,
+        5,
+    )
+    .unwrap();
+    assert_eq!(decode_dims(&output), (96, 96));
+}
+
+#[test]
+fn target_recompression_preserves_the_facade_encode_error() {
+    let error =
+        recompress_jpeg_lossy(&[], JpegRecompressMethod::Auto, 30.0, false, &mse, 5).unwrap_err();
+    assert!(matches!(error.error(), zenjxl::JxlError::Encode(_)));
+}

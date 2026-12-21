@@ -159,3 +159,41 @@ fn gated_branch_never_worse_than_lean_member() {
         lean.len()
     );
 }
+
+#[test]
+fn strided_trials_match_original_sweep_candidates_byte_for_byte() {
+    const CELLS: [&str; 4] = [
+        "mod-e9_lloyd-pal0",
+        "mod-e9_seeds2",
+        "mod-e10_lloyd-pal0",
+        "mod-e10_maxsamples8192",
+    ];
+    for (kind, trials) in [("palette", 4), ("near-gray", 4), ("gradient", 1)] {
+        let pixels: Vec<_> = (0..97 * 136)
+            .map(|i| {
+                let (x, y) = (i % 136, i / 136);
+                let v = (x * 21 + y * 3) as u8;
+                if x >= 131 {
+                    return Rgb::new(255, x as u8, y as u8);
+                }
+                match kind {
+                    "palette" => Rgb::new(v % 4, 0, (y % 7) as u8 * 40),
+                    "near-gray" => Rgb::new(v, v, v.saturating_add((x % 9) as u8)),
+                    _ => Rgb::new(v, x as u8, y as u8),
+                }
+            })
+            .collect();
+        let img = ImgRef::new_stride(&pixels, 131, 97, 136);
+        let expected = CELLS[..trials]
+            .iter()
+            .map(|id| {
+                let BuiltConfig::Lossless(cfg) = variant_from_cell_id(id).unwrap().build() else {
+                    panic!("expected lossless candidate {id}");
+                };
+                jxl_encoder::convenience::encode_rgb8_lossless(img, &cfg).unwrap()
+            })
+            .min_by_key(Vec::len)
+            .unwrap();
+        assert_eq!(assert_lossless_roundtrip(img), expected, "{kind}");
+    }
+}

@@ -236,7 +236,19 @@ impl<'a> JxlItems<'a> {
             );
         }
         let mut format = decoder.current_pixel_format().clone();
-        if info
+        if info.uses_original_profile
+            && !format.color_type.is_grayscale()
+            && info
+                .extra_channels
+                .iter()
+                .any(|ec| ec.ec_type == jxl::api::ExtraChannel::Black)
+        {
+            // Requesting the Black extra channel suppresses CMYK->RGB conversion in the
+            // native pipeline; pack 4-channel CMYK so primary pixels retain K and are not
+            // mislabeled as RGB.
+            format.color_type = jxl::api::JxlColorType::Cmyk;
+            decoder.set_pixel_format(format.clone());
+        } else if info
             .extra_channels
             .iter()
             .any(|ec| ec.ec_type == jxl::api::ExtraChannel::Alpha)
@@ -248,7 +260,12 @@ impl<'a> JxlItems<'a> {
                 .ok_or_else(|| Error::other("packed color cannot carry required alpha"))?;
             decoder.set_pixel_format(format.clone());
         }
-        let profile = decoder.output_color_profile().clone();
+        let profile =
+            if format.color_type == jxl::api::JxlColorType::Cmyk && embedded_color.is_cmyk() {
+                embedded_color.clone()
+            } else {
+                decoder.output_color_profile().clone()
+            };
         // PixelView requires whole-pixel strides, not just sample alignment.
         // We own these buffers, so request one pixel of padding. The native
         // 13-byte padding stress path remains in the native qualification harness.

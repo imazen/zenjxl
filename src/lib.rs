@@ -52,7 +52,7 @@ pub mod collection;
 #[cfg(feature = "decode")]
 mod decode;
 mod error;
-#[cfg(any(feature = "decode", all(feature = "encode", feature = "zencodec")))]
+#[cfg(feature = "decode")]
 mod hdr;
 #[cfg(all(feature = "zencodec", feature = "decode"))]
 mod incremental;
@@ -60,17 +60,7 @@ mod incremental;
 mod inventory;
 #[cfg(feature = "jpeg-lossy")]
 pub mod jpeg_lossy;
-/// Self-verified lossless encode for low-color-count content — a small
-/// fixed candidate set (via [`sweep::variant_from_cell_id`]) instead of
-/// trusting a single default config. See the module docs for the RD
-/// justification.
-///
-/// **Research-derived, not yet a long-term-stable API commitment.**
-/// Gated behind `__expert` alongside [`sweep`], consistent with this
-/// project's policy that MLP/research-derived work routes through the
-/// `__expert` escape hatch rather than being exposed as unconditionally
-/// stable API; the specific candidate set may change as more research
-/// happens.
+/// Experimental RGB8 lossless trials delegated to the native encoder.
 #[cfg(all(feature = "encode", feature = "__expert"))]
 pub mod lossless_verify;
 #[cfg(all(feature = "encode", any(feature = "zencodec", feature = "__expert")))]
@@ -122,6 +112,13 @@ pub use codec::{
     JxlEncoderConfig, JxlRowEncoder,
 };
 
+/// Native zencodec decode jobs, including incremental and animation entry points.
+#[cfg(all(feature = "decode", feature = "zencodec"))]
+pub use jxl::codec as native_decoder;
+/// Native zencodec encode jobs, including still, row and animation entry points.
+#[cfg(all(feature = "encode", feature = "zencodec"))]
+pub use jxl_encoder::codec as native_encoder;
+
 // Resolved-plan introspection (JxlEncoderConfig::resolve_plan). Same
 // stability caveat as everything behind `__expert`.
 #[cfg(all(feature = "zencodec", feature = "encode", feature = "__expert"))]
@@ -138,7 +135,10 @@ pub use jxl::api::JxlCodestreamLevel;
 
 // Re-export encoder config types for callers.
 #[cfg(feature = "encode")]
-pub use jxl_encoder::{LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode};
+pub use jxl_encoder::{
+    EncodeAdmission, LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode, ResolvedEncodeJob,
+    SizeTargetOutcome,
+};
 
 // Re-export container utilities and quality mapping. jxl-encoder 0.4.0 (#76)
 // privatized its `container` module; these three survive as crate-root
@@ -205,5 +205,7 @@ pub use jxl_encoder::api::EncoderStrategy;
 #[cfg(feature = "__expert")]
 pub use jxl_encoder::ValidationError as JxlValidationError;
 
-#[cfg(feature = "metadata-rewrite")]
+#[cfg(all(feature = "metadata-rewrite", feature = "decode"))]
+pub use jxl::metadata;
+#[cfg(all(feature = "metadata-rewrite", not(feature = "decode")))]
 pub mod metadata;

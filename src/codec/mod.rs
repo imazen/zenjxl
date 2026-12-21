@@ -40,8 +40,6 @@ const GRAY_LINEAR_ALPHA: zenpixels::ColorSpace = zenpixels::ColorSpace::gray(
 
 #[cfg(any(feature = "encode", feature = "decode"))]
 use crate::error::JxlError;
-#[cfg(feature = "encode")]
-use whereat::ResultAtExt;
 
 #[cfg(any(feature = "encode", feature = "decode"))]
 type At<E> = whereat::At<E>;

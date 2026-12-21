@@ -99,7 +99,7 @@ pub(crate) fn probe_output_with_cms_and_loops(
     let meta = configure_decoder_header(&mut decoder, &[], None, cms.has_cms(), false)?;
     let spec = meta.spec.clone();
     let hdr = hdr_metadata(data, meta.intensity_target);
-    let (exif, xmp) = probe_container_metadata(data, &mut decoder, make_options)?;
+    let (exif, xmp) = probe_container_metadata(data, &mut decoder, make_options, admission)?;
     Ok((meta.into_jxl_info(hdr, exif, xmp), spec, loop_count))
 }
 
@@ -112,36 +112,14 @@ const MAX_PROBE_METADATA_BOX: usize = 16 * 1024 * 1024;
 /// Returns `(trailing_exif, trailing_xmp, has_trailing_brob)` using last-box-wins
 /// precedence matching `decode()`.
 fn scan_trailing_raw_metadata_boxes(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, bool) {
-    let Some(mut boxes) = data.strip_prefix(b"\0\0\0\x0cJXL \r\n\x87\n") else {
-        return (None, None, false);
-    };
     let mut seen_codestream = false;
     let mut exif = None;
     let mut xmp = None;
     let mut has_trailing_brob = false;
 
-    while let Some((head, _)) = boxes.split_first_chunk::<8>() {
-        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-        let box_type = [head[4], head[5], head[6], head[7]];
-        let (len, header) = match size {
-            0 => (boxes.len(), 8),
-            1 => {
-                let Some(extended) = boxes.get(8..).and_then(|rest| rest.first_chunk::<8>()) else {
-                    break;
-                };
-                let Ok(len) = usize::try_from(u64::from_be_bytes(*extended)) else {
-                    break;
-                };
-                (len, 16)
-            }
-            n => (n as usize, 8),
-        };
-        if len < header {
-            break;
-        }
-        let Some(payload) = boxes.get(header..len) else {
-            break;
-        };
+    for item in probe_boxes(data) {
+        let box_type = item.kind();
+        let payload = item.payload();
         if matches!(&box_type, b"jxlc" | b"jxlp") {
             seen_codestream = true;
         } else if seen_codestream {
@@ -164,10 +142,6 @@ fn scan_trailing_raw_metadata_boxes(data: &[u8]) -> (Option<Vec<u8>>, Option<Vec
                 _ => {}
             }
         }
-        let Some(rest) = boxes.get(len..) else {
-            break;
-        };
-        boxes = rest;
     }
 
     (exif, xmp, has_trailing_brob)
@@ -185,13 +159,20 @@ fn probe_container_metadata(
     data: &[u8],
     decoder: &mut JxlDecoder<WithImageInfo>,
     make_options: impl Fn() -> JxlDecoderOptions,
+    admission: Option<HeaderAdmission<'_>>,
 ) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), At<JxlError>> {
     let mut exif = decoder.take_exif();
     let mut xmp = decoder.take_xmp();
     let (trailing_exif, trailing_xmp, has_trailing_brob) = scan_trailing_raw_metadata_boxes(data);
     if has_trailing_brob {
-        let trailing_opts = make_options().with_scan_frames_only(true);
-        match scan_trailing_boxes(data, trailing_opts, None) {
+        let mut input = data;
+        match read_header(
+            &mut input,
+            || make_options().with_scan_frames_only(true),
+            admission,
+        )
+        .and_then(|decoder| scan_trailing_frames(input, decoder, None))
+        {
             Ok((_, ex, xm, _)) => {
                 exif = ex.or(exif);
                 xmp = xm.or(xmp);
@@ -408,7 +389,7 @@ pub(crate) fn decode_with_still_admission_and_cms(
         .with_limits(base_opts.limits().clone())
         .with_pulse(base_opts.pulse().clone())
         .with_adjust_orientation(base_opts.adjust_orientation());
-    let (decoder, meta) = read_decode_header(
+    let (decoder, meta, _output_reservation) = read_decode_header(
         &mut input,
         make_options,
         admission,
@@ -426,7 +407,7 @@ pub(crate) fn decode_with_still_admission_and_cms(
     finish_decoded_frame(
         final_decoder,
         &mut input,
-        Some((data, trailing_options)),
+        Some((data, trailing_options, admission)),
         buf,
         meta,
         stop.as_deref(),
@@ -442,45 +423,35 @@ pub(crate) fn read_decode_header(
     preferred: &[PixelFormat],
     limits: Option<&JxlLimits>,
     has_cms: bool,
-) -> Result<(JxlDecoder<WithImageInfo>, DecodedHeaderMeta), At<JxlError>> {
-    let original = *input;
-    let mut decoder = read_header_with_stop(input, &make_options, admission, stop)?;
-    let mut meta = configure_decoder_header(&mut decoder, preferred, limits, has_cms, true)?;
-    if let Some(rule) = admission
+) -> Result<
+    (
+        JxlDecoder<WithImageInfo>,
+        DecodedHeaderMeta,
+        Option<jxl::api::JxlOutputReservation>,
+    ),
+    At<JxlError>,
+> {
+    let mut decoder = read_header_with_stop(input, make_options, admission, stop)?;
+    let meta = configure_decoder_header(&mut decoder, preferred, limits, has_cms, true)?;
+    let reservation = if let Some(rule) = admission
         && rule.mode.level() == JxlCodestreamLevel::Level10
         && !meta.has_animation
         && let Some(caller_limits) = rule.limits
-        && let Some(budget) = caller_limits.max_memory_bytes
+        && caller_limits.max_memory_bytes.is_some()
     {
-        // The wrapper allocates and holds the destination while the native
-        // decoder works. Its tracker cannot see that allocation. Open the
-        // pixel pass with the remaining budget once output geometry is known.
         let output_bytes = meta.buf_size as u64;
         caller_limits
             .check_memory(output_bytes.saturating_add(1))
             .map_err(limit_error)?;
-        let native_budget = budget - output_bytes;
-        drop((decoder, meta));
-        *input = original;
-        decoder = read_header_with_stop(
-            input,
-            || {
-                let mut options = make_options();
-                let limits = options.limits_mut();
-                limits.set_max_memory_bytes(Some(
-                    limits
-                        .max_memory_bytes()
-                        .unwrap_or(native_budget)
-                        .min(native_budget),
-                ));
-                options
-            },
-            admission,
-            stop,
-        )?;
-        meta = configure_decoder_header(&mut decoder, preferred, limits, has_cms, true)?;
-    }
-    Ok((decoder, meta))
+        Some(
+            decoder
+                .reserve_output_bytes(output_bytes)
+                .map_err(|error| error.map_error(map_err))?,
+        )
+    } else {
+        None
+    };
+    Ok((decoder, meta, reservation))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -544,40 +515,33 @@ pub(crate) fn decode_frame_to_storage(
     Ok((buf, final_decoder))
 }
 
+type TrailingBoxes = (
+    Option<jxl::api::GainMapBundle>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
 /// Read an animation's trailing metadata without decoding later frames.
 /// The scan carries the same configured limits and cancellation token as the
 /// first-frame decode. The caller preserves the decoded first frame if later
 /// framing is malformed; cancellation and resource failures remain errors.
-#[allow(clippy::type_complexity)]
 fn scan_trailing_boxes(
     data: &[u8],
     options: JxlDecoderOptions,
+    admission: Option<HeaderAdmission<'_>>,
     step_stop: Option<&dyn enough::Stop>,
-) -> Result<
-    (
-        Option<jxl::api::GainMapBundle>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-    ),
-    At<JxlError>,
-> {
-    use jxl::api::states;
+) -> Result<TrailingBoxes, At<JxlError>> {
     let mut input = data;
-    let decoder = JxlDecoder::<states::Initialized>::new(options);
-    let init_res = match step_stop {
-        Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
-        None => decoder.process(&mut input),
-    }
-    .map_err(|e| e.map_error(map_err))?;
-    let ProcessingResult::Complete {
-        result: mut decoder,
-    } = init_res
-    else {
-        return Err(whereat::at!(JxlError::UnexpectedEof(
-            "animation metadata header".into()
-        )));
-    };
+    let decoder = read_header_with_stop(&mut input, || options, admission, step_stop)?;
+    scan_trailing_frames(input, decoder, step_stop)
+}
+
+fn scan_trailing_frames(
+    mut input: &[u8],
+    mut decoder: JxlDecoder<WithImageInfo>,
+    step_stop: Option<&dyn enough::Stop>,
+) -> Result<TrailingBoxes, At<JxlError>> {
     while decoder.has_more_frames() {
         let frame_res = match step_stop {
             Some(s) => decoder.process_with_pulse(&mut input, &jxl::api::StopOnly::borrowed(s)),
@@ -633,11 +597,18 @@ fn scan_trailing_boxes(
     Ok((gm, ex, xm, hcdr))
 }
 
+type TrailerScan<'a> = (&'a [u8], JxlDecoderOptions, Option<HeaderAdmission<'a>>);
+
+fn terminal_unbounded_auxiliary(data: &[u8]) -> Option<usize> {
+    let box_ = jxl::api::JxlBoxes::new(data).ok()?.last()?.ok()?;
+    (box_.extends_to_end() && matches!(&box_.kind(), b"jhgm" | b"jxli")).then(|| box_.range().start)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_decoded_frame(
     mut final_decoder: JxlDecoder<WithImageInfo>,
     input: &mut &[u8],
-    trailing_scan: Option<(&[u8], JxlDecoderOptions)>,
+    mut trailing_scan: Option<TrailerScan<'_>>,
     mut buf: PixelStorage,
     meta: DecodedHeaderMeta,
     stop: Option<&dyn enough::Stop>,
@@ -663,12 +634,12 @@ pub(crate) fn finish_decoded_frame(
         }};
     }
     if final_decoder.has_more_frames()
-        && let Some((full_data, trailing_options)) = trailing_scan
+        && let Some((full_data, trailing_options, admission)) = trailing_scan.take()
     {
         // A one-shot decode of an animation stops after its first frame, so
         // the boxes after the codestream are further off. Find them with a
         // header-only scan of the whole file (no pixel buffers).
-        match scan_trailing_boxes(full_data, trailing_options, step_stop) {
+        match scan_trailing_boxes(full_data, trailing_options, admission, step_stop) {
             Ok((gm, ex, xm, hc)) => {
                 gain_map = gm.or(gain_map.take());
                 exif = ex.or(exif.take());
@@ -702,7 +673,29 @@ pub(crate) fn finish_decoded_frame(
             {
                 return Err(error.map_error(map_err));
             }
-            Err(_) => {}
+            Err(error) => {
+                if matches!(error.error(), jxl::api::Error::InvalidBox)
+                    && let Some((data, options, admission)) = trailing_scan
+                    && let Some(offset) = terminal_unbounded_auxiliary(data)
+                {
+                    // The native frame reader now leaves these boxes to the drain.
+                    // Replay the prefix to tell a rejected auxiliary box from any
+                    // earlier malformed trailer, which still ends the walk quietly.
+                    match scan_trailing_boxes(&data[..offset], options, admission, step_stop) {
+                        Ok(_) => return Err(error.map_error(map_err)),
+                        Err(replay)
+                            if matches!(
+                                replay.error(),
+                                JxlError::Cancelled(_) | JxlError::LimitExceeded(..)
+                            ) || matches!(replay.error(), JxlError::Decode(inner)
+                                if inner.kind() == jxl::api::ErrorClass::LimitExceeded) =>
+                        {
+                            return Err(replay);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
         }
     }
 

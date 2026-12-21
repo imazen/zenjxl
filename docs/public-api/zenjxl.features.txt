@@ -9,25 +9,27 @@
 
 ## summary
 #
-#   pub modules                                 3
-#   pub types (struct/enum/trait/alias)        19
+#   pub modules                                 2
+#   pub types (struct/enum/trait/alias)        15
 #   pub consts/statics                          8
-#   free functions                              6
-#   inherent methods                           30
-#   struct fields                              16
-#   enum variants                               8
-#   trait roster entries (type × trait)        44
-#   auto-trait-complete types                   9
+#   free functions                              4
+#   inherent methods                           27
+#   struct fields                              10
+#   re-exports                                  8
+#   trait roster entries (type × trait)        30
+#   auto-trait-complete types                   6
 #   auto-trait exceptions                       9
 #
 # per-module pub lines:
-#   (root)                           51
+#   (root)                           53
 #   collection                       12
-#   jpeg_lossy                       26
-#   metadata                          1
+#   jpeg_lossy                        9
 
-## items (90 lines)
+## items (74 lines)
 
+pub use metadata
+pub use native_decoder
+pub use native_encoder
 pub mod collection
 pub struct collection::JxlCollectionConfig
 pub const fn collection::JxlCollectionConfig::new(usize, u64) -> Self
@@ -43,34 +45,15 @@ pub collection::JxlSourceFacts::frame_timecode: core::option::Option<u32>
 pub collection::JxlSourceFacts::header: zenjxl_decoder::api::JxlBasicInfo
 pub collection::JxlSourceFacts::is_last: bool
 pub mod jpeg_lossy
-#[non_exhaustive] pub enum jpeg_lossy::InferredMetric
-pub jpeg_lossy::InferredMetric::Butteraugli
-pub jpeg_lossy::InferredMetric::Cvvdp
-pub jpeg_lossy::InferredMetric::ZensimA
-pub fn jpeg_lossy::InferredMetric::approx_relative_target(self, f32, f32) -> f32
-pub fn jpeg_lossy::InferredMetric::higher_is_better(self) -> bool
-#[non_exhaustive] pub enum jpeg_lossy::JpegRecompressMethod
-pub jpeg_lossy::JpegRecompressMethod::Auto
-pub jpeg_lossy::JpegRecompressMethod::Coarsen
-pub jpeg_lossy::JpegRecompressMethod::Reencode
-#[non_exhaustive] pub enum jpeg_lossy::QualityTarget
-pub jpeg_lossy::QualityTarget::Inferred
-pub jpeg_lossy::QualityTarget::Inferred::abs_level: f32
-pub jpeg_lossy::QualityTarget::Inferred::floor: f32
-pub jpeg_lossy::QualityTarget::Inferred::higher_is_better: bool
-pub jpeg_lossy::QualityTarget::Inferred::relative_target: f32
-pub jpeg_lossy::QualityTarget::Relative
-pub jpeg_lossy::QualityTarget::Relative::higher_is_better: bool
-pub jpeg_lossy::QualityTarget::Relative::level: f32
-pub fn jpeg_lossy::QualityTarget::inferred_preliminary(&[u8], jpeg_lossy::InferredMetric, f32) -> core::option::Option<Self>
-pub fn jpeg_lossy::predict_inferred_floor(&[u8], jpeg_lossy::InferredMetric) -> core::option::Option<f32>
+pub use jpeg_lossy::InferredMetric
+pub use jpeg_lossy::JpegRecompressMethod
+pub use jpeg_lossy::QualityTarget
+pub use jpeg_lossy::RelativeScorer
+pub use jpeg_lossy::predict_inferred_floor
 pub fn jpeg_lossy::recompress_jpeg_coarsen(&[u8], f32, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
-pub fn jpeg_lossy::recompress_jpeg_lossy(&[u8], jpeg_lossy::JpegRecompressMethod, f32, bool, &jpeg_lossy::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
-pub fn jpeg_lossy::recompress_jpeg_lossy_relative(&[u8], f32, bool, &jpeg_lossy::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
-pub fn jpeg_lossy::recompress_jpeg_lossy_target(&[u8], jpeg_lossy::JpegRecompressMethod, jpeg_lossy::QualityTarget, &jpeg_lossy::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
-pub type jpeg_lossy::RelativeScorer<'a> = (dyn core::ops::function::Fn(&[u8], &[u8], u32, u32) -> f32 + 'a)
-pub mod metadata
-pub fn metadata::rewrite<'a>(&zencodec::metadata_rewrite::RewriteRequest<'a>) -> core::result::Result<zencodec::metadata_rewrite::Plan<'a>, zencodec::metadata_rewrite::Error>
+pub fn jpeg_lossy::recompress_jpeg_lossy(&[u8], jxl_encoder::jpeg::target::JpegRecompressMethod, f32, bool, &jxl_encoder::jpeg::target::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
+pub fn jpeg_lossy::recompress_jpeg_lossy_relative(&[u8], f32, bool, &jxl_encoder::jpeg::target::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
+pub fn jpeg_lossy::recompress_jpeg_lossy_target(&[u8], jxl_encoder::jpeg::target::JpegRecompressMethod, jxl_encoder::jpeg::target::QualityTarget, &jxl_encoder::jpeg::target::RelativeScorer<'_>, u8) -> core::result::Result<alloc::vec::Vec<u8>, whereat::at::At<JxlError>>
 pub struct GainMapData
 pub GainMapData::jhgm_payload: alloc::vec::Vec<u8>
 pub struct JxlAnimationFrameDecoder
@@ -119,7 +102,7 @@ pub fn JxlEncoderConfig::with_noise(self, bool) -> Self
 pub struct JxlIncrementalDecoder
 pub struct JxlRowEncoder
 
-## trait impls (17 types)
+## trait impls (14 types)
 
 GainMapData: Clone, Debug
 JxlAnimationFrameDecoder: zencodec::traits::decoder::AnimationFrameDecoder
@@ -135,13 +118,10 @@ JxlIncrementalDecoder: zencodec::traits::incremental::IncrementalDecode
 JxlRowEncoder: zencodec::traits::encoder::RowEncoder
 collection::JxlCollectionConfig: Clone, Copy, Debug, zencodec::collection::factory::CollectionFactory
 collection::JxlRawLayer: Clone, Debug
-jpeg_lossy::InferredMetric: Clone, Copy, Debug, Eq, PartialEq
-jpeg_lossy::JpegRecompressMethod: Clone, Copy, Debug, Default, Eq, PartialEq
-jpeg_lossy::QualityTarget: Clone, Copy, Debug
 
 ## auto traits
 
-9 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+6 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 JxlAnimationFrameDecoder: !RefUnwindSafe !Sync !UnwindSafe
 JxlAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
 JxlDecodeJob: !RefUnwindSafe !UnwindSafe
