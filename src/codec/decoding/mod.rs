@@ -219,12 +219,12 @@ impl zencodec::decode::DecoderConfig for JxlDecoderConfig {
         // does not characterize a scaling knee, so the estimate does not
         // promise core scaling.
         let out_bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
-        match estimate_jxl_decode(image.width(), image.height(), out_bpp) {
-            Some((peak, wall_ms)) => ResourceEstimate::new(peak, wall_ms)
-                .with_threading(ThreadingInformation::SERIAL)
-                .at_cores(compute.cores()),
-            None => ResourceEstimate::conservative(image).at_cores(compute.cores()),
-        }
+        let (peak_est, peak_max, wall_ms) =
+            estimate_jxl_decode(image.width(), image.height(), out_bpp);
+        ResourceEstimate::new(peak_est, wall_ms)
+            .with_peak_memory_bytes_max(peak_max)
+            .with_threading(ThreadingInformation::SERIAL)
+            .at_cores(compute.cores())
     }
 
     fn job<'a>(self) -> Self::Job<'a> {
@@ -243,42 +243,49 @@ impl zencodec::decode::DecoderConfig for JxlDecoderConfig {
     }
 }
 
-/// Estimate `(peak_memory_bytes, wall_ms)` for a JXL decode of a
-/// `width × height` image producing `out_bpp` bytes per output pixel.
+/// Estimate `(peak_memory_bytes_est, peak_memory_bytes_max, wall_ms)` for a JXL
+/// decode of a `width × height` image producing `out_bpp` bytes per output pixel.
 ///
-/// Returns `None` only on dimension overflow (a forged header), in which
-/// case the caller falls back to
-/// [`ResourceEstimate::conservative`](zencodec::estimate::ResourceEstimate::conservative).
+/// Uses saturating arithmetic so forged/extreme dimensions saturate at
+/// `u64::MAX` instead of wrapping or panicking.
 ///
 /// Model (a rough envelope, not a measured calibration — JXL decode peak
 /// is content-dependent on the VarDCT vs modular path):
-/// * **peak** = output buffer (`W·H·out_bpp`) + a VarDCT/modular working
+/// * **peak_est** = output buffer (`W·H·out_bpp`) + a VarDCT/modular working
 ///   set + a fixed entropy/context overhead. The working set is taken as
 ///   `WORKING_BYTES_PER_PX` per pixel — the decoder carries the image as
 ///   internal f32 planes (≈ 3·4 B/px for XYB/RGB) plus LF/HF coefficient
 ///   and upsampling buffers, the largest live set across the passes.
+/// * **peak_max** = `peak_est` + up to 4 retained reference frames (`64 B/px` =
+///   4 frames × 4 f32 planes for patches and blending).
 /// * **wall_ms** = pixels / throughput, at a conservative
 ///   `DECODE_MPIX_PER_S` (JXL decode is markedly slower per pixel than
 ///   PNG/JPEG).
 #[must_use]
-fn estimate_jxl_decode(width: u32, height: u32, out_bpp: u8) -> Option<(u64, u64)> {
+fn estimate_jxl_decode(width: u32, height: u32, out_bpp: u8) -> (u64, u64, u64) {
     // Internal working set beyond the output buffer: f32 color planes plus
     // coefficient / upsampling scratch — the dominant live allocation on
     // the VarDCT path.
     const WORKING_BYTES_PER_PX: u64 = 24;
+    // Patches and blending can retain up to four native reference frames,
+    // each holding up to three f32 color planes and one f32 alpha plane.
+    const REFERENCE_FRAMES_BYTES_PER_PX: u64 = 4 * 4 * 4;
     // Entropy tables, context model, frame header scratch — size-independent.
     const FIXED_OVERHEAD_BYTES: u64 = 16 * 1024 * 1024;
     // Conservative JXL decode throughput (megapixels / second).
     const DECODE_MPIX_PER_S: f64 = 60.0;
 
-    let pixels = (width as u64).checked_mul(height as u64)?;
-    let output_bytes = pixels.checked_mul(out_bpp as u64)?;
-    let working = pixels.checked_mul(WORKING_BYTES_PER_PX)?;
-    let peak = output_bytes
-        .checked_add(working)?
-        .checked_add(FIXED_OVERHEAD_BYTES)?;
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let output_bytes = pixels.saturating_mul(u64::from(out_bpp));
+    let working = pixels.saturating_mul(WORKING_BYTES_PER_PX);
+    let peak_est = output_bytes
+        .saturating_add(working)
+        .saturating_add(FIXED_OVERHEAD_BYTES);
+    let frame_floor = pixels.saturating_mul(u64::from(out_bpp).max(4));
+    let reference_frames = pixels.saturating_mul(REFERENCE_FRAMES_BYTES_PER_PX);
+    let peak_max = peak_est.max(frame_floor).saturating_add(reference_frames);
     let wall_ms = (pixels as f64 / (DECODE_MPIX_PER_S * 1_000.0)).ceil() as u64;
-    Some((peak, wall_ms))
+    (peak_est, peak_max, wall_ms)
 }
 
 // ── JxlDecodeJob ────────────────────────────────────────────────────
