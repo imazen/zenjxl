@@ -136,8 +136,7 @@ pub use jxl::api::JxlCodestreamLevel;
 // Re-export encoder config types for callers.
 #[cfg(feature = "encode")]
 pub use jxl_encoder::{
-    AdaptiveControl, AdaptiveOptions, AdaptiveStats, AdaptiveTiming, EncodeAdmission,
-    LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode, ResolvedEncodeJob,
+    EncodeAdmission, LosslessConfig, LossyConfig, PixelLayout, ProgressiveMode, ResolvedEncodeJob,
     SizeTargetOutcome,
 };
 
