@@ -1905,6 +1905,36 @@ fn estimate_decode_resources_is_sane() {
     assert!(el.wall_ms().unwrap() >= es.wall_ms().unwrap());
 }
 
+#[cfg(feature = "decode")]
+#[test]
+fn estimate_decode_resources_includes_reference_frame_bound() {
+    use zencodec::decode::DecoderConfig;
+    use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics};
+
+    let cfg = JxlDecoderConfig::new();
+    let compute = ComputeEnvironment::conservative();
+
+    for (w, h, fmt) in [
+        (256u32, 256u32, zenpixels::PixelFormat::RGB8_SRGB),
+        (1024, 768, zenpixels::PixelFormat::RGBA8_SRGB),
+        (512, 512, zenpixels::PixelFormat::RGBAF32_LINEAR),
+    ] {
+        let img = ImageCharacteristics::new(w, h, fmt);
+        let est = cfg.estimate_decode_resources(&img, &compute);
+        let pixels = u64::from(w) * u64::from(h);
+        let peak_est = est.peak_memory_bytes_est().expect("est modeled");
+        let peak_max = est.peak_memory_bytes_max().expect("max modeled");
+        assert_eq!(peak_max, peak_est + pixels * 64);
+    }
+
+    // Extreme dimensions saturate cleanly at u64::MAX without panicking.
+    let huge =
+        ImageCharacteristics::new(u32::MAX, u32::MAX, zenpixels::PixelFormat::RGBAF32_LINEAR);
+    let huge_est = cfg.estimate_decode_resources(&huge, &compute);
+    assert_eq!(huge_est.peak_memory_bytes_est(), Some(u64::MAX));
+    assert_eq!(huge_est.peak_memory_bytes_max(), Some(u64::MAX));
+}
+
 #[cfg(feature = "reconstruct-hdr")]
 #[test]
 fn exp2_f32_matches_exact_and_fractional_stops() {
