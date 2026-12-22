@@ -23,6 +23,3 @@ test = false
 doc = false
 bench = false
 
-[patch.crates-io]
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "aad884a6834ddc5e63cdb5c70511a78a466c130a" }
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "088e4b8f5491318151128cbfee38a9c37dd6d591" }
