@@ -24,9 +24,5 @@ doc = false
 bench = false
 
 [patch.crates-io]
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "e8ea4fc0535fd1cf1a1858d314efa33fc00d30d2" }
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "ad1fe063e3c393a27b121d89d97cdbf7f64411d4" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "aad884a6834ddc5e63cdb5c70511a78a466c130a" }
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "088e4b8f5491318151128cbfee38a9c37dd6d591" }

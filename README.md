@@ -40,12 +40,8 @@ also add the pixel crates and — for cancellation — `almost-enough`:
 ```toml
 zenpixels = "0.6"               # PixelBuf and PixelFormat
 zenpixels-convert = "0.6"       # PixelConvertExt::convert_to_with_peak
-almost-enough = "0.4.4"        # a ready-made cancellation token (optional)
+almost-enough = "0.4.5"         # a ready-made cancellation token (optional)
 ```
-
-The versioned examples target the paired release. For integration builds,
-select the draft Git revision and copy the root `[patch.crates-io]` entries
-into the consuming workspace.
 
 ## Quick start
 
@@ -219,11 +215,32 @@ default features and enable `encode`, `decode` and `cms`.
 ## Limitations
 
 - The `encode_rgb8`/`encode_rgba8`/… convenience wrappers are u8-only. The
-  `LossyConfig`/`LosslessConfig` `encode()` path and the zencodec adapter support
-  wider bit depths (16-bit and linear-f32 layouts via `PixelLayout`).
-- zenjxl-decoder does not yet support all JPEG XL features (e.g., some edge cases in progressive decoding).
+  `LossyConfig`/`LosslessConfig` `encode()` path and the `zencodec` adapter
+  support wider bit depths (16-bit and linear/PQ/HLG/BT.709 f32 layouts via
+  `PixelLayout`).
+- Pull-based `StreamingDecode` is not implemented (`capabilities().streaming()`
+  is `false` and returns typed `RowLevelDecode` unsupported); use sans-I/O
+  `IncrementalDecode` or `push_decoder` for streaming decode.
+
+## Status
+
+**Imazen-Supported:** Tier 1 — Active Development · **API (Semver):** Evolving
+
+`zenjxl-decoder` passes 40/40 [libjxl conformance](https://github.com/libjxl/conformance)
+cases (Level 5 + Level 10) and 184/184 `codec-corpus` JXL files. `jxl-encoder`
+is verified against three independent decoders (`jxl-rs`, `jxl-oxide`, `djxl`
+v0.13.0).
+
+### Production Supply Chain
+
+Default builds (`#![forbid(unsafe_code)]`) depend only on pure-Rust crates:
+
+- **Imazen / Zen crates:** [`zenjxl-decoder`](https://crates.io/crates/zenjxl-decoder), [`jxl-encoder`](https://crates.io/crates/jxl-encoder), [`zencodec`](https://crates.io/crates/zencodec), [`zenpixels`](https://crates.io/crates/zenpixels), [`enough`](https://crates.io/crates/enough), [`whereat`](https://crates.io/crates/whereat), plus transitive Imazen foundations (`archmage`, `magetypes`, `magemath`, `how-far`, `lcms`, `linear-srgb`, `garb`, `zenpixels-convert`).
+- **Audited external utilities:** `bytemuck`, `rgb`, `thiserror` (plus optional `imgref`, `rayon`, `brotli` via feature flags).
 
 ## License & Support
+**Imazen-Supported:** Tier 1 — Active Development · **API (Semver):** Evolving
+
 Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenjxl/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenjxl/blob/main/LICENSE-COMMERCIAL).
 
 I've maintained and developed open-source image server software -- and the 40+
@@ -260,7 +277,7 @@ contribute back than maintain a parallel codebase. Open an issue or reach out.
 
 | | |
 |:--|:--|
-| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · **zenjxl** · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] · [ultrahdr] |
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · **zenjxl** · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] |
 | Internals & compression | [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] · [zenav1-svt] · [zenflate] · [zenzstd] · [zenhash] |
 | Processing & color | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] · [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] · [lcms] |
 | Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
@@ -280,7 +297,6 @@ contribute back than maintain a parallel codebase. Open an issue or reach out.
 [jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
 [zentiff]: https://github.com/imazen/zenextras
-[ultrahdr]: https://github.com/imazen/ultrahdr
 [rav1d-safe]: https://github.com/imazen/rav1d-safe
 [zenavif-parse]: https://github.com/imazen/zenavif
 [zenavif-serialize]: https://github.com/imazen/zenavif

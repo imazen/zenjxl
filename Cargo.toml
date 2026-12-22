@@ -32,20 +32,19 @@ zencodec = { version = ">=0.2.0, <0.4.0" }
 zenpixels = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["icc", "rgb"] }
 # Pixel orientation, HDR measurements, and export ICC profiles for the adapter.
 zenpixels-convert = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
-jxl = { version = "0.4.0", package = "zenjxl-decoder", optional = true }
-jxl-encoder = { version = "0.4.0", optional = true, default-features = false, features = ["std", "convenience"] }
+jxl = { version = "0.4.1", package = "zenjxl-decoder", optional = true }
+jxl-encoder = { version = "0.4.1", optional = true, default-features = false, features = ["std", "convenience"] }
 # Gain-map reconstruction (`reconstruct-hdr`) uses `zenpixels-convert/gainmap`
 # with ISO 21496-1 parameter parsing from `zenmeta`.
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
 
-# Unpublished paired contract and native backends, pinned for reproducible CI.
-# Consumer roots must carry the matching patches until registry publication.
+# Pre-publish pins for 0.4.1 backends (removed once zenjxl-decoder 0.4.1 and
+# jxl-encoder 0.4.1 are live on crates.io). `zencodec`/`zenmeta`/`zencodec-testkit`
+# stay pinned only for dev-only `zencodec_testkit::http` tests/examples; the
+# published library builds against crates.io `zencodec 0.2.0` + `zenmeta 0.1.0`.
 [patch.crates-io]
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e8ea4d1fd72280b231a17f1468ef31deeec05423" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "92a1ef57cb8b102bc4051a97a937740d893fb407" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "006d464cae7c3116ccb275e0296fd0410a7395b1" }
-zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "9cba8e86279b7dd4dfb9396aca22230720296b4d" }
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "088e4b8f5491318151128cbfee38a9c37dd6d591" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "aad884a6834ddc5e63cdb5c70511a78a466c130a" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
