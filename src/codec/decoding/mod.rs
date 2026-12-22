@@ -213,20 +213,13 @@ impl zencodec::decode::DecoderConfig for JxlDecoderConfig {
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
         let out_bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
-        // Patches and blending can retain up to four native reference frames,
-        // each holding up to three f32 color planes and one f32 alpha plane.
-        const REFERENCE_FRAMES_BYTES_PER_PX: u64 = 4 * 4 * 4;
-        let pixels = u64::from(image.width()).saturating_mul(u64::from(image.height()));
-        let (peak_est, wall_ms) =
-            match jxl::api::JxlDecodeEstimate::for_image(image.width(), image.height(), out_bpp) {
-                Some(estimate) => (estimate.peak_memory_bytes(), estimate.single_core_ms()),
-                None => (u64::MAX, pixels.div_ceil(60_000)),
-            };
-        let frame_floor = pixels.saturating_mul(u64::from(out_bpp).max(4));
-        let reference_frames = pixels.saturating_mul(REFERENCE_FRAMES_BYTES_PER_PX);
-        let peak_max = peak_est.max(frame_floor).saturating_add(reference_frames);
-        ResourceEstimate::new(peak_est, wall_ms)
-            .with_peak_memory_bytes_max(peak_max)
+        let estimate = jxl::api::JxlDecodeEstimate::for_image_saturating(
+            image.width(),
+            image.height(),
+            out_bpp,
+        );
+        ResourceEstimate::new(estimate.peak_memory_bytes(), estimate.single_core_ms())
+            .with_peak_memory_bytes_max(estimate.peak_memory_bytes_max())
             .with_threading(ThreadingInformation::SERIAL)
             .at_cores(compute.cores())
     }
