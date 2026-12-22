@@ -43,8 +43,8 @@ jxl-encoder = { version = "0.4.1", optional = true, default-features = false, fe
 # stay pinned only for dev-only `zencodec_testkit::http` tests/examples; the
 # published library builds against crates.io `zencodec 0.2.0` + `zenmeta 0.1.0`.
 [patch.crates-io]
-zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e4f5feb924923745eb51f3162ae164dbb2e3aede" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "cfbf161e0f0313eb14688723bd17d273410d521e" }
+zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "088e4b8f5491318151128cbfee38a9c37dd6d591" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "aad884a6834ddc5e63cdb5c70511a78a466c130a" }
 zencodec = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zenmeta = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }
 zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "f41aa9cf2459a8f25f813536aa09bd3c64df3c84" }

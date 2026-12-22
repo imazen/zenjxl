@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### QUEUED BREAKING CHANGES
+- None yet.
+
 ## [0.3.0] - 2026-12-22
 
 Major ecosystem upgrade adopting `zenpixels 0.6`, `zencodec 0.2`, unconditional
