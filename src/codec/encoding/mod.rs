@@ -971,12 +971,8 @@ impl JxlEncodeJob {
         if width == 0 || height == 0 {
             return Err(whereat::at!(JxlError::InvalidInput("empty canvas".into())));
         }
-        if format.layout().sample() != SampleType::U8
-            || !matches!(
-                format.layout().order(),
-                ChannelOrder::Rgbx | ChannelOrder::Bgrx
-            )
-        {
+        validate_encode_format(format)?;
+        if !is_packed_rgbx_u8(format) {
             JxlEncoder::descriptor_to_layout(format)?;
         }
         if let Some(limits) = &self.limits {
@@ -1066,10 +1062,7 @@ impl zencodec::encode::EncodeJob for JxlEncodeJob {
         let limits = self.limits;
         let encoder = zencodec::encode::EncodeJob::encoder(self)?;
         let mut native_declaration = declaration.clone();
-        let layout = declaration.pixel_format.layout();
-        let packed = if layout.sample() == SampleType::U8
-            && matches!(layout.order(), ChannelOrder::Rgbx | ChannelOrder::Bgrx)
-        {
+        let packed = if is_packed_rgbx_u8(&declaration.pixel_format) {
             let format = declaration
                 .pixel_format
                 .with_layout_adapting_alpha(SampleLayout::RGB8, zenpixels::AlphaMode::None)
@@ -1079,6 +1072,8 @@ impl zencodec::encode::EncodeJob for JxlEncodeJob {
         } else {
             None
         };
+        let canonicalize_opaque =
+            packed.is_none() && needs_opaque_canonicalization(&declaration.pixel_format);
         let native = encoder
             .into_native_job()?
             .row_encoder(&native_declaration)
@@ -1087,6 +1082,7 @@ impl zencodec::encode::EncodeJob for JxlEncodeJob {
             native,
             declaration: declaration.clone(),
             packed,
+            canonicalize_opaque,
             pulse,
             limits,
             rows_pushed: 0,
@@ -1128,9 +1124,133 @@ pub struct JxlRowEncoder {
     native: jxl_encoder::codec::JxlRowEncoder,
     declaration: EncodeDeclaration,
     packed: Option<PixelFormat>,
+    canonicalize_opaque: bool,
     pulse: Option<zencodec::SharedPulse>,
     limits: Option<ResourceLimits>,
     rows_pushed: u32,
+}
+
+fn is_packed_rgbx_u8(format: &PixelFormat) -> bool {
+    matches!(format.layout(), SampleLayout::RGBX8 | SampleLayout::BGRX8)
+}
+
+fn needs_opaque_canonicalization(format: &PixelFormat) -> bool {
+    format.color().alpha() == zenpixels::AlphaMode::Opaque
+        && matches!(
+            format.layout().order(),
+            ChannelOrder::Rgba | ChannelOrder::Bgra | ChannelOrder::GrayAlpha
+        )
+}
+
+fn validate_encode_format(format: &PixelFormat) -> Result<(), At<JxlError>> {
+    if !format.layout().packing().is_full() {
+        return Err(whereat::at!(JxlError::UnsupportedOperation(
+            UnsupportedOperation::PixelFormat,
+        )));
+    }
+    if format.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full {
+        return Err(whereat::at!(JxlError::UnsupportedOperation(
+            UnsupportedOperation::PixelFormat,
+        )));
+    }
+    let alpha = format.color().alpha();
+    if alpha == zenpixels::AlphaMode::Premultiplied
+        || (!is_packed_rgbx_u8(format) && alpha == zenpixels::AlphaMode::Undefined)
+    {
+        return Err(whereat::at!(JxlError::UnsupportedOperation(
+            UnsupportedOperation::PixelFormat,
+        )));
+    }
+    Ok(())
+}
+
+fn canonicalize_opaque_rows<F>(
+    rows: &PixelView<'_>,
+    limits: Option<&ResourceLimits>,
+    total_rows: u32,
+    check_control: F,
+) -> Result<(Vec<u8>, usize), At<zencodec::CodecError>>
+where
+    F: Fn() -> Result<(), At<zencodec::CodecError>>,
+{
+    let layout = rows.format().layout();
+    let bpp = layout.bytes_per_pixel();
+    if let Some(limits) = limits {
+        let retained = (u64::from(rows.width()) * u64::from(total_rows))
+            .checked_mul(bpp as u64)
+            .ok_or_else(|| row_allocation_error("row capacity overflow".into()))?;
+        limits.check_memory(retained).map_err(|error| {
+            zencodec::CodecError::of(whereat::at!(JxlError::LimitExceeded(
+                error.to_string(),
+                error.kind()
+            )))
+        })?;
+    }
+    check_control()?;
+    let w = rows.width() as usize;
+    let h = rows.height() as usize;
+    let stride = w
+        .checked_mul(bpp)
+        .ok_or_else(|| row_allocation_error("row stride overflow".into()))?;
+    let count = stride
+        .checked_mul(h)
+        .ok_or_else(|| row_allocation_error("row capacity overflow".into()))?;
+    let mut bytes = alloc::vec::Vec::new();
+    bytes
+        .try_reserve_exact(count)
+        .map_err(|error| row_allocation_error(error.to_string()))?;
+    if w > 0 && h > 0 {
+        const STRIP_ROWS: usize = 64;
+        let map_err = |error: garb::SizeError| row_input_error(error.to_string());
+        for y in 0..h {
+            if y.is_multiple_of(STRIP_ROWS) {
+                check_control()?;
+            }
+            let start = bytes.len();
+            bytes.extend_from_slice(&rows.row(y as u32)[..stride]);
+            let dst_row = &mut bytes[start..start + stride];
+            match layout {
+                SampleLayout::RGBA8 | SampleLayout::BGRA8 => {
+                    garb::bytes::fill_alpha_rgba(dst_row).map_err(map_err)?;
+                }
+                SampleLayout::GRAYA8 => {
+                    for px in dst_row.as_chunks_mut::<2>().0 {
+                        px[1] = 255;
+                    }
+                }
+                SampleLayout::RGBA16 => {
+                    let max = u16::MAX.to_ne_bytes();
+                    for px in dst_row.as_chunks_mut::<8>().0 {
+                        px[6..8].copy_from_slice(&max);
+                    }
+                }
+                SampleLayout::GRAYA16 => {
+                    let max = u16::MAX.to_ne_bytes();
+                    for px in dst_row.as_chunks_mut::<4>().0 {
+                        px[2..4].copy_from_slice(&max);
+                    }
+                }
+                SampleLayout::RGBAF32 => {
+                    let one = 1.0f32.to_ne_bytes();
+                    for px in dst_row.as_chunks_mut::<16>().0 {
+                        px[12..16].copy_from_slice(&one);
+                    }
+                }
+                SampleLayout::GRAYAF32 => {
+                    let one = 1.0f32.to_ne_bytes();
+                    for px in dst_row.as_chunks_mut::<8>().0 {
+                        px[4..8].copy_from_slice(&one);
+                    }
+                }
+                _ => {
+                    return Err(zencodec::CodecError::of(whereat::at!(
+                        JxlError::UnsupportedOperation(UnsupportedOperation::PixelFormat)
+                    )));
+                }
+            }
+        }
+    }
+    Ok((bytes, stride))
 }
 
 impl JxlEncoder {
@@ -1178,14 +1298,39 @@ impl zencodec::encode::Encoder for JxlEncoder {
     fn encode(self, pixels: PixelView<'_>) -> Result<EncodeOutput, At<zencodec::CodecError>> {
         let (width, height) = (pixels.width(), pixels.height());
         if let Err(error) = self.check_limits(width, height) {
-            let layout = pixels.format().layout();
-            if layout.sample() != SampleType::U8
-                || !matches!(layout.order(), ChannelOrder::Rgbx | ChannelOrder::Bgrx)
-            {
+            validate_encode_format(pixels.format()).map_err(zencodec::CodecError::of)?;
+            if !is_packed_rgbx_u8(pixels.format()) {
                 // The facade has always checked layout before rejecting the canvas.
                 Self::descriptor_to_layout(pixels.format()).map_err(zencodec::CodecError::of)?;
             }
             return Err(zencodec::CodecError::of(error));
+        }
+        validate_encode_format(pixels.format()).map_err(zencodec::CodecError::of)?;
+        if needs_opaque_canonicalization(pixels.format()) {
+            let pulse = self.pulse.clone();
+            let limits = self.limits;
+            let (bytes, stride) =
+                canonicalize_opaque_rows(&pixels, limits.as_ref(), height, || {
+                    if let Some(pulse) = &pulse {
+                        enough::Stop::check(pulse).map_err(|reason| {
+                            zencodec::CodecError::of(whereat::at!(JxlError::Cancelled(reason)))
+                        })?;
+                    }
+                    Ok(())
+                })?;
+            let mut canonical = PixelView::new(&bytes, width, height, stride, pixels.format())
+                .map_err(|error| row_input_error(error.to_string()))?;
+            let hdr = pixels.hdr();
+            if !hdr.is_empty() {
+                canonical = canonical.with_hdr(hdr);
+            }
+            if let Some(origin) = pixels.origin() {
+                canonical = canonical.with_origin(origin);
+            }
+            return self
+                .into_native_job()?
+                .encode(canonical)
+                .map_err(map_native_job_error);
         }
         self.into_native_job()?
             .encode(pixels)
@@ -1279,18 +1424,57 @@ impl JxlRowEncoder {
                 )))
             })?;
         }
-        let stride = rows.width() as usize * 3;
+        let w = rows.width() as usize;
+        let h = rows.height() as usize;
+        let stride = w
+            .checked_mul(3)
+            .ok_or_else(|| row_allocation_error("row stride overflow".into()))?;
         let count = stride
-            .checked_mul(rows.height() as usize)
+            .checked_mul(h)
             .ok_or_else(|| row_allocation_error("row capacity overflow".into()))?;
         let mut bytes = alloc::vec::Vec::new();
         bytes
             .try_reserve_exact(count)
             .map_err(|error| row_allocation_error(error.to_string()))?;
-        let rgb = rows.format().layout().order() == ChannelOrder::Rgbx;
-        for y in 0..rows.height() {
-            for &[a, g, b, _] in rows.row(y).as_chunks::<4>().0 {
-                bytes.extend_from_slice(&if rgb { [a, g, b] } else { [b, g, a] });
+        bytes.resize(count, 0);
+        let is_bgra = rows.format().layout().order() != ChannelOrder::Rgbx;
+        if w > 0 && h > 0 {
+            const STRIP_ROWS: usize = 64;
+            let map_err = |error: garb::SizeError| row_input_error(error.to_string());
+            if let Some((src, src_stride)) = rows.as_strided() {
+                let mut y0 = 0usize;
+                while y0 < h {
+                    self.check_control()?;
+                    let strip_h = (h - y0).min(STRIP_ROWS);
+                    let src_strip = &src[y0 * src_stride..];
+                    let dst_strip = &mut bytes[y0 * stride..(y0 + strip_h) * stride];
+                    if is_bgra {
+                        garb::bytes::bgra_to_rgb_strided(
+                            src_strip, dst_strip, w, strip_h, src_stride, stride,
+                        )
+                    } else {
+                        garb::bytes::rgba_to_rgb_strided(
+                            src_strip, dst_strip, w, strip_h, src_stride, stride,
+                        )
+                    }
+                    .map_err(map_err)?;
+                    y0 += strip_h;
+                }
+            } else {
+                let src_row_bytes = w * 4;
+                for y in 0..h {
+                    if y.is_multiple_of(STRIP_ROWS) {
+                        self.check_control()?;
+                    }
+                    let src_row = &rows.row(y as u32)[..src_row_bytes];
+                    let dst_row = &mut bytes[y * stride..(y + 1) * stride];
+                    if is_bgra {
+                        garb::bytes::bgra_to_rgb(src_row, dst_row)
+                    } else {
+                        garb::bytes::rgba_to_rgb(src_row, dst_row)
+                    }
+                    .map_err(map_err)?;
+                }
             }
         }
         let packed = PixelView::new(&bytes, rows.width(), rows.height(), stride, format)
@@ -1324,6 +1508,22 @@ impl zencodec::encode::RowEncoder for JxlRowEncoder {
         }
         if self.packed.is_some() {
             self.push_packed_rows(rows, total)?;
+        } else if self.canonicalize_opaque {
+            let (bytes, stride) =
+                canonicalize_opaque_rows(&rows, self.limits.as_ref(), total, || {
+                    self.check_control()
+                })?;
+            let canonical = PixelView::new(
+                &bytes,
+                rows.width(),
+                rows.height(),
+                stride,
+                &self.declaration.pixel_format,
+            )
+            .map_err(|error| row_input_error(error.to_string()))?;
+            self.native
+                .push_rows(canonical)
+                .map_err(map_native_job_error)?;
         } else {
             self.native.push_rows(rows).map_err(map_native_job_error)?;
         }

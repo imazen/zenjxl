@@ -1952,3 +1952,53 @@ fn exp2_f32_matches_exact_and_fractional_stops() {
     assert_eq!(decoding::exp2_f32(f32::INFINITY), f32::INFINITY);
     assert_eq!(decoding::exp2_f32(f32::NEG_INFINITY), 0.0);
 }
+
+#[cfg(feature = "encode")]
+#[test]
+fn row_encoder_strided_rgbx8_and_bgrx8_dirty_padding_match_rgb8() {
+    use zencodec::encode::{
+        EncodeDeclaration, EncodeJob as _, EncoderConfig as _, RowEncoder as _,
+    };
+    use zenpixels::{PixelFormat, PixelView};
+
+    // Cover 1px, small odd, SIMD-tail, and >64-row multi-strip heights.
+    for &(w, h) in &[(1u32, 1u32), (3, 2), (17, 5), (33, 70)] {
+        let wu = w as usize;
+        let hu = h as usize;
+        let stride3 = wu * 3 + 7;
+        let stride4 = (wu + 3) * 4 + 3;
+
+        let mut rgb = vec![0xA1u8; stride3 * hu];
+        let mut rgbx = vec![0xB2u8; stride4 * hu];
+        let mut bgrx = vec![0xC3u8; stride4 * hu];
+        for y in 0..hu {
+            for x in 0..wu {
+                let r = ((x * 19 + y * 13 + 5) & 0xFF) as u8;
+                let g = ((x * 11 + y * 29 + 7) & 0xFF) as u8;
+                let b = ((x * 37 + y * 17 + 3) & 0xFF) as u8;
+                let dirty_x = ((x ^ y).wrapping_mul(41) & 0xFE) as u8;
+
+                let o3 = y * stride3 + x * 3;
+                rgb[o3..o3 + 3].copy_from_slice(&[r, g, b]);
+
+                let o4 = y * stride4 + x * 4;
+                rgbx[o4..o4 + 4].copy_from_slice(&[r, g, b, dirty_x]);
+                bgrx[o4..o4 + 4].copy_from_slice(&[b, g, r, dirty_x ^ 0x5A]);
+            }
+        }
+
+        let encode_rows = |buf: &[u8], stride: usize, fmt: PixelFormat| {
+            let decl = EncodeDeclaration::new(w, h, fmt.clone());
+            let mut enc = JxlEncoderConfig::new().job().row_encoder(&decl).unwrap();
+            let view = PixelView::new(buf, w, h, stride, fmt).unwrap();
+            enc.push_rows(view).unwrap();
+            enc.finish().unwrap().into_vec()
+        };
+
+        let out_rgb = encode_rows(&rgb, stride3, PixelFormat::RGB8_SRGB);
+        let out_rgbx = encode_rows(&rgbx, stride4, PixelFormat::RGBX8_SRGB);
+        let out_bgrx = encode_rows(&bgrx, stride4, PixelFormat::BGRX8_SRGB);
+        assert_eq!(out_rgbx, out_rgb, "strided row RGBX8 != RGB8 ({w}x{h})");
+        assert_eq!(out_bgrx, out_rgb, "strided row BGRX8 != RGB8 ({w}x{h})");
+    }
+}
