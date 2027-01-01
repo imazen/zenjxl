@@ -231,4 +231,47 @@ fn jxl_rejects_reduced_packing_narrow_range_and_premultiplied_and_canonicalizes_
     for px in dec_bytes.as_chunks::<4>().0 {
         assert_eq!(px, &[100, 11, 7, 255]);
     }
+
+    // 5. Opaque BGRA8 one-shot must preserve attached HDR metadata and match
+    //    both declared rows and a straight A=255 control byte-for-byte.
+    let hdr = zenpixels::HdrMetadata::new(Some(zenpixels::ContentLightLevel::new(1000, 300)), None);
+    let mut straight_clean = Vec::with_capacity(8 * 8 * 4);
+    let mut opaque_dirty = Vec::with_capacity(8 * 8 * 4);
+    for _ in 0..64 {
+        straight_clean.extend_from_slice(&[7u8, 11, 100, 255]);
+        opaque_dirty.extend_from_slice(&[7u8, 11, 100, 0]);
+    }
+    let opaque_view = PixelView::new(&opaque_dirty, 8, 8, 32, &opaque_bgra)
+        .unwrap()
+        .with_hdr(hdr.clone());
+    let straight_view = PixelView::new(&straight_clean, 8, 8, 32, PixelFormat::BGRA8_SRGB)
+        .unwrap()
+        .with_hdr(hdr.clone());
+    let oneshot_hdr = cfg
+        .clone()
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(opaque_view.clone())
+        .unwrap()
+        .into_vec();
+    let straight_hdr = cfg
+        .clone()
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(straight_view)
+        .unwrap()
+        .into_vec();
+    let decl_hdr = EncodeDeclaration::new(8, 8, opaque_bgra.clone())
+        .with_pixel_metadata(zencodec::decode::RowMetadata::from_view(&opaque_view));
+    let mut row_hdr = cfg.clone().job().row_encoder(&decl_hdr).unwrap();
+    row_hdr.push_rows(opaque_view).unwrap();
+    let streamed_hdr = row_hdr.finish().unwrap().into_vec();
+    assert_eq!(oneshot_hdr, straight_hdr);
+    assert_eq!(oneshot_hdr, streamed_hdr);
+    assert!(
+        oneshot_hdr.windows(4).any(|w| w == b"hCdR"),
+        "one-shot opaque BGRA8 must preserve HDR hCdR box"
+    );
 }

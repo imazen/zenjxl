@@ -1186,6 +1186,7 @@ where
             )))
         })?;
     }
+    check_control()?;
     let w = rows.width() as usize;
     let h = rows.height() as usize;
     let stride = w
@@ -1198,7 +1199,6 @@ where
     bytes
         .try_reserve_exact(count)
         .map_err(|error| row_allocation_error(error.to_string()))?;
-    bytes.resize(count, 0);
     if w > 0 && h > 0 {
         const STRIP_ROWS: usize = 64;
         let map_err = |error: garb::SizeError| row_input_error(error.to_string());
@@ -1206,9 +1206,9 @@ where
             if y.is_multiple_of(STRIP_ROWS) {
                 check_control()?;
             }
-            let src_row = &rows.row(y as u32)[..stride];
-            let dst_row = &mut bytes[y * stride..(y + 1) * stride];
-            dst_row.copy_from_slice(src_row);
+            let start = bytes.len();
+            bytes.extend_from_slice(&rows.row(y as u32)[..stride]);
+            let dst_row = &mut bytes[start..start + stride];
             match layout {
                 SampleLayout::RGBA8 | SampleLayout::BGRA8 => {
                     garb::bytes::fill_alpha_rgba(dst_row).map_err(map_err)?;
@@ -1318,8 +1318,15 @@ impl zencodec::encode::Encoder for JxlEncoder {
                     }
                     Ok(())
                 })?;
-            let canonical = PixelView::new(&bytes, width, height, stride, pixels.format())
+            let mut canonical = PixelView::new(&bytes, width, height, stride, pixels.format())
                 .map_err(|error| row_input_error(error.to_string()))?;
+            let hdr = pixels.hdr();
+            if !hdr.is_empty() {
+                canonical = canonical.with_hdr(hdr);
+            }
+            if let Some(origin) = pixels.origin() {
+                canonical = canonical.with_origin(origin);
+            }
             return self
                 .into_native_job()?
                 .encode(canonical)
