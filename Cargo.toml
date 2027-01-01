@@ -65,7 +65,7 @@ archmage = { version = "0.9.33", features = ["std"] }
 moxcms = { version = ">=0.8.1, <0.10" }
 # SSIMULACRA2 scoring for the sweep-validation harness
 # (examples/sweep_validate.rs).
-fast-ssim2 = "0.8.2"
+fast-ssim2 = "0.10.1"
 # Pure-Rust PNG loading for example harnesses (sweep_validate, proxy_policy_sweep,
 # fleetbench_repro) without pulling legacy zencodec/zenpixels dev edges.
 png = "0.18"
