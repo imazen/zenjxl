@@ -32,6 +32,7 @@ zencodec = { version = ">=0.2.0, <0.4.0" }
 zenpixels = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["icc", "rgb"] }
 # Pixel orientation, HDR measurements, and export ICC profiles for the adapter.
 zenpixels-convert = { version = ">=0.6.0, <0.8.0", default-features = false, features = ["rgb", "icc-db"], optional = true }
+garb = { version = "0.3.0", default-features = false, optional = true }
 jxl = { version = "0.4.1", package = "zenjxl-decoder", optional = true }
 jxl-encoder = { version = "0.4.1", optional = true, default-features = false, features = ["std", "convenience"] }
 # Gain-map reconstruction (`reconstruct-hdr`) uses `zenpixels-convert/gainmap`
@@ -106,7 +107,7 @@ __expert = ["encode", "jxl-encoder/__expert", "dep:imgref"]
 # adapter's OrientationHint baking (`orient::apply_orientation`) and zenmeta
 # for ISO 21496-1 jhgm gain-map parsing; zencodec itself is a non-optional dep,
 # so this flag only toggles the trait-impl code.
-zencodec = ["jxl-encoder?/zencodec", "jxl?/zencodec", "dep:zenpixels-convert", "dep:zenmeta", "zenmeta/gainmap"]
+zencodec = ["jxl-encoder?/zencodec", "jxl?/zencodec", "dep:zenpixels-convert", "dep:garb", "dep:zenmeta", "zenmeta/gainmap"]
 # Native HDR reconstruction for `GainMapRender::ReconstructHdr` (zencodec
 # adapter): SDR-base jhgm bundles get the gain map applied via
 # zenpixels-convert (`gainmap` feature) into linear f32/f16 output + CLL/MDCV

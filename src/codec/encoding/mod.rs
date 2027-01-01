@@ -1279,18 +1279,57 @@ impl JxlRowEncoder {
                 )))
             })?;
         }
-        let stride = rows.width() as usize * 3;
+        let w = rows.width() as usize;
+        let h = rows.height() as usize;
+        let stride = w
+            .checked_mul(3)
+            .ok_or_else(|| row_allocation_error("row stride overflow".into()))?;
         let count = stride
-            .checked_mul(rows.height() as usize)
+            .checked_mul(h)
             .ok_or_else(|| row_allocation_error("row capacity overflow".into()))?;
         let mut bytes = alloc::vec::Vec::new();
         bytes
             .try_reserve_exact(count)
             .map_err(|error| row_allocation_error(error.to_string()))?;
-        let rgb = rows.format().layout().order() == ChannelOrder::Rgbx;
-        for y in 0..rows.height() {
-            for &[a, g, b, _] in rows.row(y).as_chunks::<4>().0 {
-                bytes.extend_from_slice(&if rgb { [a, g, b] } else { [b, g, a] });
+        bytes.resize(count, 0);
+        let is_bgra = rows.format().layout().order() != ChannelOrder::Rgbx;
+        if w > 0 && h > 0 {
+            const STRIP_ROWS: usize = 64;
+            let map_err = |error: garb::SizeError| row_input_error(error.to_string());
+            if let Some((src, src_stride)) = rows.as_strided() {
+                let mut y0 = 0usize;
+                while y0 < h {
+                    self.check_control()?;
+                    let strip_h = (h - y0).min(STRIP_ROWS);
+                    let src_strip = &src[y0 * src_stride..];
+                    let dst_strip = &mut bytes[y0 * stride..(y0 + strip_h) * stride];
+                    if is_bgra {
+                        garb::bytes::bgra_to_rgb_strided(
+                            src_strip, dst_strip, w, strip_h, src_stride, stride,
+                        )
+                    } else {
+                        garb::bytes::rgba_to_rgb_strided(
+                            src_strip, dst_strip, w, strip_h, src_stride, stride,
+                        )
+                    }
+                    .map_err(map_err)?;
+                    y0 += strip_h;
+                }
+            } else {
+                let src_row_bytes = w * 4;
+                for y in 0..h {
+                    if y.is_multiple_of(STRIP_ROWS) {
+                        self.check_control()?;
+                    }
+                    let src_row = &rows.row(y as u32)[..src_row_bytes];
+                    let dst_row = &mut bytes[y * stride..(y + 1) * stride];
+                    if is_bgra {
+                        garb::bytes::bgra_to_rgb(src_row, dst_row)
+                    } else {
+                        garb::bytes::rgba_to_rgb(src_row, dst_row)
+                    }
+                    .map_err(map_err)?;
+                }
             }
         }
         let packed = PixelView::new(&bytes, rows.width(), rows.height(), stride, format)
