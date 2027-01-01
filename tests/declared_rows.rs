@@ -152,3 +152,83 @@ fn declared_depth_rejects_off_grid_rows_without_accepting_them() {
         Some(on_grid.as_slice())
     );
 }
+
+#[test]
+fn jxl_rejects_reduced_packing_narrow_range_and_premultiplied_and_canonicalizes_opaque_bgra() {
+    use zenpixels::{AlphaMode, BitPacking, SampleLayout, SignalRange};
+
+    let cfg = JxlEncoderConfig::new().with_fidelity(Fidelity::Lossless);
+
+    // 1. Reduced-bit RGBX/BGRX must be rejected in both one-shot and row encoding.
+    for (base_layout, base_fmt) in [
+        (SampleLayout::RGBX8, PixelFormat::RGBX8_SRGB),
+        (SampleLayout::BGRX8, PixelFormat::BGRX8_SRGB),
+    ] {
+        let reduced_layout = base_layout
+            .try_with_packing(BitPacking::lsb(4).unwrap())
+            .unwrap();
+        let reduced_fmt = PixelFormat::new(reduced_layout, base_fmt.color().clone()).unwrap();
+        let buf = vec![0x0Fu8; 4 * 4 * 4];
+        let view = PixelView::new(&buf, 4, 4, 16, &reduced_fmt).unwrap();
+        assert!(cfg.clone().job().encoder().unwrap().encode(view).is_err());
+        let decl = EncodeDeclaration::new(4, 4, reduced_fmt);
+        assert!(cfg.clone().job().plan_encode(&decl).is_err());
+        assert!(cfg.clone().job().row_encoder(&decl).is_err());
+    }
+
+    // 2. Narrow-range RGBX/BGRX/RGB8 must be rejected in both one-shot and row encoding.
+    for base_fmt in [
+        PixelFormat::RGBX8_SRGB,
+        PixelFormat::BGRX8_SRGB,
+        PixelFormat::RGB8_SRGB,
+    ] {
+        let narrow_fmt = base_fmt.with_range(SignalRange::Narrow).unwrap();
+        let bpp = narrow_fmt.layout().bytes_per_pixel();
+        let buf = vec![128u8; 4 * 4 * bpp];
+        let view = PixelView::new(&buf, 4, 4, 4 * bpp, &narrow_fmt).unwrap();
+        assert!(cfg.clone().job().encoder().unwrap().encode(view).is_err());
+        let decl = EncodeDeclaration::new(4, 4, narrow_fmt);
+        assert!(cfg.clone().job().plan_encode(&decl).is_err());
+        assert!(cfg.clone().job().row_encoder(&decl).is_err());
+    }
+
+    // 3. Premultiplied BGRA8/RGBA8 must be rejected in both one-shot and row encoding.
+    for base_fmt in [PixelFormat::BGRA8_SRGB, PixelFormat::RGBA8_SRGB] {
+        let premul_fmt = base_fmt.with_alpha(AlphaMode::Premultiplied).unwrap();
+        let buf = vec![64u8; 4 * 4 * 4];
+        let view = PixelView::new(&buf, 4, 4, 16, &premul_fmt).unwrap();
+        assert!(cfg.clone().job().encoder().unwrap().encode(view).is_err());
+        let decl = EncodeDeclaration::new(4, 4, premul_fmt);
+        assert!(cfg.clone().job().plan_encode(&decl).is_err());
+        assert!(cfg.clone().job().row_encoder(&decl).is_err());
+    }
+
+    // 4. Opaque BGRA8 with dirty alpha byte 0 must canonicalize alpha to 255 in both paths.
+    let opaque_bgra = PixelFormat::BGRA8_SRGB
+        .with_alpha(AlphaMode::Opaque)
+        .unwrap();
+    let mut dirty = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..16 {
+        dirty.extend_from_slice(&[7u8, 11, 100, 0]);
+    }
+    let oneshot = cfg
+        .clone()
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&dirty, 4, 4, 16, &opaque_bgra).unwrap())
+        .unwrap()
+        .into_vec();
+    let decl = EncodeDeclaration::new(4, 4, opaque_bgra.clone());
+    let mut row_enc = cfg.clone().job().row_encoder(&decl).unwrap();
+    row_enc
+        .push_rows(PixelView::new(&dirty, 4, 4, 16, &opaque_bgra).unwrap())
+        .unwrap();
+    let streamed = row_enc.finish().unwrap().into_vec();
+    assert_eq!(oneshot, streamed);
+    let dec = zenjxl::decode(&streamed, None, &[]).unwrap();
+    let dec_bytes = dec.pixels.as_contiguous_bytes().unwrap();
+    for px in dec_bytes.as_chunks::<4>().0 {
+        assert_eq!(px, &[100, 11, 7, 255]);
+    }
+}
